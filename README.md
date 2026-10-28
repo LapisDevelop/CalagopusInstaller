@@ -1,0 +1,208 @@
+# Automated Calagopus Installer <img align="right" height="40" src="https://calagopus.com/badges/made_for_calagopus.svg" alt="Made for Calagopus">
+
+![Bash](https://img.shields.io/badge/Shell-Bash-4EAA25?logo=gnu-bash&logoColor=white)
+[![License: MIT](https://img.shields.io/github/license/LapisDevelop/CalagopusInstaller)](LICENSE)
+[![Discord](https://img.shields.io/discord/1496109452867145738?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/t3ZyCSVhAR)
+![Ubuntu](https://img.shields.io/badge/OS-Ubuntu-E95420?logo=ubuntu&logoColor=white)
+![Debian](https://img.shields.io/badge/OS-Debian-A81D33?logo=debian&logoColor=white)
+
+A one-command Bash installer for the latest version of Calagopus.
+
+> [!IMPORTANT]
+> This is an independent community installer and is not affiliated with or maintained by the Calagopus project. For Calagopus configuration and usage, see the [official Calagopus documentation](https://calagopus.com/docs).
+
+## Quick installation
+
+Run the interactive installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash
+```
+
+Answer the prompts and the installer handles the rest.
+
+## Features
+
+- Guided or [unattended installation](#unattended-installation) from one command
+- All-in-One, Panel-only, and Wings-only deployment modes
+- Basic or extension-ready (Heavy) Panel images, including [later conversion](#switch-an-existing-installation-to-heavy)
+- Automatic Docker, networking, HTTPS, DNS, and active-UFW setup
+- Automatic first-administrator creation with public registration left disabled
+- [Safe resume](#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
+
+## Supported systems
+
+| Category         | Supported (and tested)                                                 |
+| ---------------- | ---------------------------------------------------------------------- |
+| Operating system | Ubuntu or Debian (see [compatibility testing](#compatibility-testing)) |
+| CPU architecture | amd64/x86_64 or arm64/aarch64                                          |
+| Privileges       | `root` or a user with `sudo` access                                    |
+
+The installer (should) run on any Ubuntu or Debian-based system, but will ask for confirmation before proceeding on untested systems. It does not support 32-bit systems or other CPU architectures as neither does Calagopus.
+
+## Installation choices
+
+### Deployment modes
+
+| Mode             | Description                                             | Option              |
+| ---------------- | ------------------------------------------------------- | ------------------- |
+| All-in-One       | Panel and integrated Wings on one host                  | `--aio`             |
+| Panel only       | Standalone Panel for separate Wings hosts               | `--panel-only`      |
+| Wings only       | Standalone Wings node for an existing Panel             | `--wings-only`      |
+| Heavy conversion | Convert an existing supported Panel or AIO installation | `--switch-to-heavy` |
+
+### Panel images
+
+| Image | Extension support         | Option    |
+| ----- | ------------------------- | --------- |
+| Basic | No local extension builds | `--basic` |
+| Heavy | Extension builds enabled  | `--heavy` |
+
+Basic and Heavy apply only to Panel and All-in-One installations.
+
+### Standalone Wings access
+
+| Mode             | Description                                           | Option                      |
+| ---------------- | ----------------------------------------------------- | --------------------------- |
+| Caddy HTTPS      | Public node domain with automatic HTTPS               | `--domain node.example.com` |
+| Wings Proxy Mode | Browser traffic is relayed securely through the Panel | `--wings-proxy-mode`        |
+
+No support for public HTTP-only access for standalone Wings, as it is insecure and not recommended for a production environment. Use either Caddy HTTPS or Wings Proxy Mode.
+
+## Unattended installation
+
+Pass your choices as options to skip the prompts. To see every available option, run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | bash -s -- --help
+```
+
+Remember to replace all example values before running these commands.
+
+### Heavy All-in-One with HTTPS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | \
+  sudo env CALAGOPUS_ADMIN_PASSWORD='replace-with-a-strong-password' \
+  bash -s -- \
+    --aio \
+    --heavy \
+    --domain panel.example.com \
+    --public-ip 203.0.113.10 \
+    --admin-username admin \
+    --admin-email admin@example.com
+```
+
+### Basic Panel-only
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | \
+  sudo env CALAGOPUS_ADMIN_PASSWORD='replace-with-a-strong-password' \
+  bash -s -- \
+    --panel-only \
+    --basic \
+    --domain panel.example.com \
+    --public-ip 203.0.113.10 \
+    --admin-username admin \
+    --admin-email admin@example.com
+```
+
+### Wings-only with Caddy HTTPS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | \
+  sudo bash -s -- \
+    --wings-only \
+    --domain node.example.com \
+    --public-ip 203.0.113.20
+```
+
+### Wings-only with Panel Proxy Mode
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | \
+  sudo bash -s -- \
+    --wings-only \
+    --wings-proxy-mode \
+    --public-ip 192.168.1.20
+```
+
+Proxy Mode also requires `APP_ENABLE_WINGS_PROXY=true` on the Panel and the node's generated Wings Proxy URL as its Public URL.
+
+## Resume an interrupted installation
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --finish
+```
+
+The script detects the staged installation. If both Panel and Wings states exist, add `--panel-only` or `--wings-only`.
+
+## Switch an existing installation to Heavy
+
+For a supported Compose installation at `/opt/calagopus-panel`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --switch-to-heavy
+```
+
+The conversion preserves existing data and the encryption key, backs up the Compose file, and rolls back if Heavy fails to start.
+
+## Compatibility testing
+
+A system is marked as tested (and working) only after a complete fresh-machine installation passes.
+
+| System               | Status          |
+| -------------------- | --------------- |
+| Ubuntu 26.10         | ⌚ To test      |
+| Ubuntu 26.04 LTS     | ✅ Tested       |
+| Ubuntu 24.04 LTS     | ✅ Tested       |
+| Ubuntu 22.04 LTS     | ⌚ To test      |
+| Debian 13 (Trixie)   | ⌚ To test      |
+| Debian 12 (Bookworm) | ⌚ To test      |
+| Debian 11 (Bullseye) | ⌚ To test      |
+
+## Planned improvements/features
+
+There may be more features added to the installer in the future; Some planned improvements include:
+
+### Panel and Wings setup
+
+- [ ] Create or select a location
+- [ ] Pair standalone Wings installations with the Panel
+- [ ] Configure the node and public addresses
+- [ ] Set memory and disk limits from the host's available resources
+- [ ] Configure the SFTP address and port
+- [ ] Create allocation IPs and port ranges
+- [ ] Automatically enable Wings Proxy Mode on a remote Panel
+- [ ] Select and configure a disk limiter
+
+### Eggs and servers
+
+- [ ] Import selected egg repositories
+- [ ] Import selected eggs
+- [ ] Optionally create the first game server
+
+### Optional services and Panel settings
+
+- [ ] Install and register a game-server database host
+- [ ] Configure server backup storage
+- [ ] Configure Panel database and configuration backups
+- [ ] Configure outgoing mail and test delivery
+- [ ] Configure administrator security and two-factor authentication
+
+### Post-install checks
+
+- [ ] Check Panel health and HTTPS
+- [ ] Check Wings pairing and connectivity
+- [ ] Check SFTP and public game ports
+
+### Safe updates
+
+- [ ] Update Panel and Wings
+- [ ] Verify the update and roll back failed updates
+
+The Panel's own PostgreSQL database is already created during installation. The [optional database-host work](#optional-services-and-panel-settings) is for databases used by hosted game servers.
+
+## Support
+
+**For the script itself**, you can ask and/or suggest improvements on the [Discord Server](https://discord.gg/t3ZyCSVhAR); for **Calagopus** questions see the [official Calagopus documentation](https://calagopus.com/docs).
