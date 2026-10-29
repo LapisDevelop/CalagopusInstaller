@@ -18,8 +18,8 @@ readonly PANEL_COMPOSE_BASE_URL="https://raw.githubusercontent.com/calagopus/pan
 readonly WINGS_COMPOSE_URL="https://raw.githubusercontent.com/calagopus/wings/refs/heads/main/compose.local.yml"
 
 # Keep in sync with compatibility table in README.md (ID:VERSION_ID from /etc/os-release).
-readonly TESTED_SYSTEMS="ubuntu:26.04 ubuntu:24.04"
-readonly UNTESTED_SYSTEMS="ubuntu:22.04 ubuntu:26.10 debian:11 debian:12 debian:13"
+readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04"
+readonly UNTESTED_SYSTEMS="debian:11 debian:12 debian:13"
 
 DOCKER_REPO_OS=""
 DOCKER_REPO_SUITE=""
@@ -155,6 +155,8 @@ read_password_masked() {
 
 on_error() {
     local exit_code=$?
+    # A failure inside $(...) would otherwise print this error more than once; only print it from the main script.
+    ((BASH_SUBSHELL == 0)) || exit "$exit_code"
     printf '%sError:%s installation stopped at line %s (exit %s).\n' "$RED" "$RESET" "$1" "$exit_code" >&2
     printf 'Failed command: %s\n' "$2" >&2
     if [[ -n $INSTALL_DIR && -f "${INSTALL_DIR}/compose.yml" ]]; then
@@ -563,13 +565,17 @@ detect_host_address() {
     # Ask Linux which local address it uses for normal outbound traffic.
     if [[ -z $PUBLIC_IP && ( $ACCESS_MODE == "ip" || $WINGS_ACCESS_MODE == "proxy" ) ]]; then
         candidate=$(route_source_ipv4 1.1.1.1 || true)
-        validate_ipv4 "$candidate" 2>/dev/null && PUBLIC_IP=$candidate
+        if validate_ipv4 "$candidate" 2>/dev/null; then
+            PUBLIC_IP=$candidate
+        fi
     fi
 
     # Fall back to public IP lookup.
     if [[ -z $PUBLIC_IP ]] && command -v curl >/dev/null; then
         candidate=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
-        validate_ipv4 "$candidate" 2>/dev/null && PUBLIC_IP=$candidate
+        if validate_ipv4 "$candidate" 2>/dev/null; then
+            PUBLIC_IP=$candidate
+        fi
     fi
 }
 
@@ -838,8 +844,8 @@ check_host() {
         docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
         [[ -n $docker_root && -d $docker_root ]] && docker_storage_path=$docker_root
     fi
-    install_disk_mb=$(df -Pm -- "$install_storage_path" | awk 'NR == 2 {print $4}')
-    docker_disk_mb=$(df -Pm -- "$docker_storage_path" | awk 'NR == 2 {print $4}')
+    install_disk_mb=$(df -Pm -- "$install_storage_path" | awk 'NR == 2 {print $4}' || true)
+    docker_disk_mb=$(df -Pm -- "$docker_storage_path" | awk 'NR == 2 {print $4}' || true)
     [[ $install_disk_mb =~ ^[0-9]+$ && $docker_disk_mb =~ ^[0-9]+$ ]] \
         || die "could not determine available disk space"
     disk_mb=$install_disk_mb
@@ -1287,7 +1293,7 @@ bootstrap_admin() {
         http_status=$(printf '%s' "$payload" | curl -sS \
             -o "$response_file" -c "$cookie_jar" -w '%{http_code}' \
             -H 'Content-Type: application/json' \
-            --data-binary @- http://127.0.0.1:8000/api/auth/register)
+            --data-binary @- http://127.0.0.1:8000/api/auth/register || true)
         unset payload
         if [[ $http_status != "200" ]] || ! jq -e '.user.admin == true' "$response_file" >/dev/null; then
             warn "Panel rejected automatic administrator creation (HTTP $http_status): $(jq -c . "$response_file" 2>/dev/null || printf 'unreadable response')"
@@ -1298,7 +1304,7 @@ bootstrap_admin() {
         http_status=$(printf '%s' "$payload" | curl -sS \
             -o "$response_file" -c "$cookie_jar" -w '%{http_code}' \
             -H 'Content-Type: application/json' \
-            --data-binary @- http://127.0.0.1:8000/api/auth/login)
+            --data-binary @- http://127.0.0.1:8000/api/auth/login || true)
         unset payload
         if [[ $http_status != "200" ]] || ! jq -e '.type == "completed" and .user.admin == true' "$response_file" >/dev/null; then
             die "the existing administrator password could not be verified"
@@ -1310,7 +1316,7 @@ bootstrap_admin() {
     http_status=$(printf '%s' "$settings_payload" | curl -sS \
         -o "$response_file" -b "$cookie_jar" -w '%{http_code}' \
         -X PUT -H 'Content-Type: application/json' \
-        --data-binary @- http://127.0.0.1:8000/api/admin/settings)
+        --data-binary @- http://127.0.0.1:8000/api/admin/settings || true)
     unset settings_payload ADMIN_PASSWORD
     [[ $http_status == "200" ]] \
         || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
@@ -1489,7 +1495,8 @@ install_caddy() {
 
 configure_ufw() {
     command -v ufw >/dev/null || return 0
-    ufw status | grep -q '^Status: active' || return 0
+    # Read the full ufw output first; piping it into grep -q can wrongly report UFW as inactive.
+    grep -q '^Status: active' <<< "$(ufw status)" || return 0
     info "Adding required rules to the active UFW firewall"
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
         ufw allow 2022/tcp

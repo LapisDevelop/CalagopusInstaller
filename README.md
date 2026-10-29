@@ -153,10 +153,10 @@ A system is marked as tested (and working) only after a complete fresh-machine i
 
 | System               | Status          |
 | -------------------- | --------------- |
-| Ubuntu 26.10         | ⌚ To test      |
+| Ubuntu 26.10         | ✅ Tested       |
 | Ubuntu 26.04 LTS     | ✅ Tested       |
 | Ubuntu 24.04 LTS     | ✅ Tested       |
-| Ubuntu 22.04 LTS     | ⌚ To test      |
+| Ubuntu 22.04 LTS     | ✅ Tested       |
 | Debian 13 (Trixie)   | ⌚ To test      |
 | Debian 12 (Bookworm) | ⌚ To test      |
 | Debian 11 (Bullseye) | ⌚ To test      |
