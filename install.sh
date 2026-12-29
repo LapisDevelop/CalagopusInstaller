@@ -18,8 +18,8 @@ readonly PANEL_COMPOSE_BASE_URL="https://raw.githubusercontent.com/calagopus/pan
 readonly WINGS_COMPOSE_URL="https://raw.githubusercontent.com/calagopus/wings/refs/heads/main/compose.local.yml"
 
 # Keep in sync with compatibility table in README.md (ID:VERSION_ID from /etc/os-release).
-readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04"
-readonly UNTESTED_SYSTEMS="debian:11 debian:12 debian:13"
+readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04 debian:13"
+readonly UNTESTED_SYSTEMS="debian:11 debian:12"
 
 DOCKER_REPO_OS=""
 DOCKER_REPO_SUITE=""
@@ -43,6 +43,8 @@ ADMIN_NAMES_COLLECTED=false
 FINISH_ONLY=false
 SKIP_DNS_CHECK=false
 SWITCH_TO_HEAVY=false
+UPDATE=false
+CHECK_ONLY=false
 ASKED_INTERACTIVELY=false
 # When the user chooses to change their answers, the earlier ones become the defaults.
 EDITING=false
@@ -178,6 +180,8 @@ Usage:
   sudo bash install.sh [options]
   sudo bash install.sh --finish
   sudo bash install.sh --switch-to-heavy
+  sudo bash install.sh --update
+  sudo bash install.sh --check
 
 Options:
   --mode MODE             Deployment mode: aio, panel, or wings
@@ -196,6 +200,8 @@ Options:
   --admin-first-name NAME Optional administrator first name
   --admin-last-name NAME  Optional administrator last name
   --finish                Resume an interrupted install (and Panel publish step)
+  --update                Update an installed Panel or Wings; rolls back on failure
+  --check                 Check the health of an installed Panel or Wings
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
 
@@ -253,6 +259,8 @@ parse_options() {
                 (($# >= 2)) || die "--admin-last-name requires a value"
                 ADMIN_LAST_NAME=$(clean_input "$2"); shift 2 ;;
             --finish) FINISH_ONLY=true; shift ;;
+            --update) UPDATE=true; shift ;;
+            --check) CHECK_ONLY=true; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=true; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option: $1" ;;
@@ -813,8 +821,8 @@ check_os_support() {
     else
         warn "${PRETTY_NAME:-This system} is not on the installer's compatibility list. It is ${DOCKER_REPO_OS^}-based, so the installation will likely work, but it is untested."
     fi
-    # Resumes and Heavy conversions run on a system the user already accepted.
-    if $FINISH_ONLY || $SWITCH_TO_HEAVY || ! has_terminal; then
+    # Resumes, updates and Heavy conversions run on a system the user already accepted.
+    if $FINISH_ONLY || $SWITCH_TO_HEAVY || $UPDATE || ! has_terminal; then
         return 0
     fi
     if $listed; then
@@ -882,6 +890,10 @@ required_ports() {
         printf '%s\n' 80 443 8000
     else
         printf '%s\n' 8000
+    fi
+    # All-in-One includes Wings, which uses port 2022 for SFTP.
+    if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+        printf '%s\n' 2022
     fi
 }
 
@@ -1098,7 +1110,8 @@ prepare_panel_stack() {
     local downloaded panel_key database_password timezone
     downloaded=$(mktemp "${INSTALL_DIR}/compose.yml.download.XXXXXX")
     curl -fL --retry 3 --proto '=https' --tlsv1.2 "${PANEL_COMPOSE_BASE_URL}/${compose_name}" -o "$downloaded"
-    grep -q "image: ghcr.io/calagopus/panel:${expected_tag}" "$downloaded" \
+    # Calagopus publishes identical images on Docker Hub (no prefix) and ghcr.io; accept either name.
+    grep -Eq "^[[:space:]]*image: (ghcr\.io/)?calagopus/panel:${expected_tag}[[:space:]]*$" "$downloaded" \
         || die "downloaded file is not the expected $deployment_label compose stack"
     if [[ $IMAGE_VARIANT == "heavy" ]]; then
         [[ $(grep -c '^[[:space:]]*- ./build/' "$downloaded") -eq 4 ]] \
@@ -1148,7 +1161,7 @@ prepare_wings_stack() {
     local downloaded timezone
     downloaded=$(mktemp "${INSTALL_DIR}/compose.yml.download.XXXXXX")
     curl -fL --retry 3 --proto '=https' --tlsv1.2 "$WINGS_COMPOSE_URL" -o "$downloaded"
-    grep -q 'image: ghcr.io/calagopus/wings:latest' "$downloaded" \
+    grep -Eq '^[[:space:]]*image: (ghcr\.io/)?calagopus/wings:latest[[:space:]]*$' "$downloaded" \
         || die "downloaded file is not the expected Wings compose stack"
     grep -Eq '^[[:space:]]*- 8080:8080([[:space:]]|$)' "$downloaded" \
         || die "expected Wings API port mapping was not found"
@@ -1199,7 +1212,8 @@ panel_responds() {
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8000 2>/dev/null || true)
         if [[ $status =~ ^(200|301|302|303|307|308)$ ]]; then
-            return
+            # The 0 is required: during a rollback after Ctrl+C, a plain "return" would report failure.
+            return 0
         fi
         sleep 2
     done
@@ -1488,6 +1502,8 @@ install_caddy() {
         printf '    reverse_proxy %s\n' "$upstream"
         printf '}\n'
     } > /etc/caddy/Caddyfile
+    # Files created by this script are readable only by root, but Caddy runs as its own user and must read this one.
+    chmod 644 /etc/caddy/Caddyfile
     caddy validate --config /etc/caddy/Caddyfile
     systemctl enable --now caddy
     systemctl reload caddy
@@ -1511,6 +1527,9 @@ configure_ufw() {
         ufw allow 443/tcp
     else
         ufw allow 8000/tcp
+    fi
+    if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+        ufw allow 2022/tcp
     fi
 }
 
@@ -1544,6 +1563,408 @@ publish_panel() {
     fi
     configure_ufw
     printf 'published\n' > "$STATE_FILE"
+}
+
+# ------------------------------------------------------------------------------
+# Health checks
+# ------------------------------------------------------------------------------
+
+FAILED_CHECKS=0
+
+# Log file for Docker Compose messages during a rollback; empty at any other time.
+# While it is set, compose() also detaches Docker Compose from the terminal, so that
+# pressing Ctrl+C or losing the SSH connection cannot stop a rollback halfway.
+ROLLBACK_LOG=""
+
+compose() {
+    if [[ -n $ROLLBACK_LOG ]]; then
+        (cd "$INSTALL_DIR" && setsid -w docker compose "$@" 2>>"$ROLLBACK_LOG")
+    else
+        (cd "$INSTALL_DIR" && docker compose "$@")
+    fi
+}
+
+check_failed() {
+    FAILED_CHECKS=$((FAILED_CHECKS + 1))
+    warn "$1"
+}
+
+# Find the existing installation and load its saved settings. Used by --update and --check.
+load_installation() {
+    if [[ -z $DEPLOYMENT_MODE ]]; then
+        if [[ -f "${PANEL_INSTALL_DIR}/compose.yml" && -f "${WINGS_INSTALL_DIR}/compose.yml" ]]; then
+            die "both Panel and Wings are installed; add --panel-only or --wings-only to choose one (when updating, update the Panel first)"
+        elif [[ -f "${WINGS_INSTALL_DIR}/compose.yml" ]]; then
+            DEPLOYMENT_MODE="wings"
+        else
+            DEPLOYMENT_MODE="panel"
+        fi
+    fi
+    set_install_paths
+    [[ -f "${INSTALL_DIR}/compose.yml" ]] || die "no Calagopus installation found in $INSTALL_DIR"
+    [[ -f $CONFIG_FILE ]] || die "the installation in $INSTALL_DIR was not created by this installer"
+    load_config
+    [[ $(cat "$STATE_FILE" 2>/dev/null || true) == "published" ]] \
+        || die "the installation in $INSTALL_DIR is not complete; run the installer with --finish first"
+    if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
+        die "Docker is not running"
+    fi
+}
+
+# Wings is running if it answers at all, over HTTP or HTTPS and with any status code.
+wings_responds() {
+    local attempts=$1 attempt
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if curl -sk -o /dev/null --max-time 3 http://127.0.0.1:8080/ \
+            || curl -sk -o /dev/null --max-time 3 https://127.0.0.1:8080/; then
+            return 0
+        fi
+        ((attempt == attempts)) || sleep 2
+    done
+    return 1
+}
+
+# Until it is paired with a Panel, Wings shows "waiting to be paired" on its web page.
+wings_awaits_pairing() {
+    grep -q 'waiting to be paired' <<< "$(curl -s --max-time 3 http://127.0.0.1:8080/ 2>/dev/null || true)"
+}
+
+# An open port is not enough: Docker accepts connections even if SFTP inside the container is down.
+# A working SFTP server always starts by sending text that begins with "SSH-".
+sftp_responds() {
+    local attempts=$1 attempt greeting
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        greeting=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2022 && head -c 4 <&3' 2>/dev/null || true)
+        [[ $greeting != "SSH-" ]] || return 0
+        ((attempt == attempts)) || sleep 2
+    done
+    return 1
+}
+
+check_containers() {
+    local service container_id status
+    for service in $(compose config --services); do
+        container_id=$(compose ps -aq "$service" | head -n 1)
+        status="missing"
+        if [[ -n $container_id ]]; then
+            status=$(docker inspect -f '{{.State.Status}}' "$container_id")
+        fi
+        if [[ $status == "running" ]]; then
+            success "Container $service is running"
+        else
+            check_failed "Container $service is $status; see: cd $INSTALL_DIR && docker compose logs --tail 100 $service"
+        fi
+    done
+}
+
+# Request the domain from Caddy on this server (127.0.0.1) instead of through the internet,
+# because on some networks a server cannot connect to its own public IP address.
+check_https() {
+    local attempts=$1 attempt problem="" result=""
+    if ! $SKIP_DNS_CHECK; then
+        problem=$(dns_problem)
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        # result becomes the HTTP status code, or curl's error message (for example, an invalid certificate).
+        result=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+            --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" 2>&1 || true)
+        if [[ $result =~ ^[234][0-9][0-9]$ ]]; then
+            success "HTTPS works for $DOMAIN"
+            # HTTPS works, so the DNS difference may be intentional (for example, Cloudflare); only warn.
+            [[ -z $problem ]] || warn "$problem"
+            return 0
+        fi
+        ((attempt == attempts)) || sleep 5
+    done
+    [[ -z $problem ]] || warn "$problem"
+    check_failed "HTTPS does not work for $DOMAIN (${result//$'\n'/ }); see: journalctl -u caddy --no-pager -n 50"
+}
+
+check_panel() {
+    local attempts=$1 address
+    if panel_responds "$attempts"; then
+        success "Panel is responding"
+    else
+        check_failed "Panel is not responding on http://127.0.0.1:8000"
+    fi
+    if [[ $ACCESS_MODE == "domain" ]]; then
+        check_https "$attempts"
+        return 0
+    fi
+    # On some networks a server cannot connect to its own public IP address, so use its local address.
+    address=$(route_source_ipv4 1.1.1.1 || true)
+    address=${address:-$PUBLIC_IP}
+    if curl -s -o /dev/null --max-time 5 "http://${address}:8000/"; then
+        success "Panel is reachable on http://${address}:8000"
+    else
+        check_failed "Panel is not reachable on http://${address}:8000"
+    fi
+}
+
+check_sftp() {
+    if sftp_responds "$1"; then
+        success "SFTP is responding on port 2022"
+    else
+        check_failed "SFTP is not responding on port 2022"
+    fi
+}
+
+check_wings() {
+    local attempts=$1 panel_address
+    if wings_responds "$attempts"; then
+        success "Wings is responding"
+    else
+        check_failed "Wings is not responding on port 8080"
+    fi
+    if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
+        check_https "$attempts"
+    fi
+    if wings_awaits_pairing; then
+        info "Wings is not paired with a Panel yet; SFTP starts after pairing"
+        return 0
+    fi
+    check_sftp "$attempts"
+    panel_address=$(sed -n "s/^remote:[[:space:]]*//p" "${INSTALL_DIR}/config/config.yml" 2>/dev/null | tr -d "\"'\r" || true)
+    if [[ -z $panel_address ]]; then
+        check_failed "Could not find the Panel address in ${INSTALL_DIR}/config/config.yml"
+    elif curl -s -o /dev/null --max-time 5 "$panel_address"; then
+        success "Wings can reach the Panel at $panel_address"
+    else
+        check_failed "Wings cannot reach the Panel at $panel_address"
+    fi
+}
+
+# Run every check, even after one fails, so all problems are shown at once. Returns 1 if any failed.
+run_checks() {
+    local attempts=${1:-1}
+    FAILED_CHECKS=0
+    info "Checking the installation"
+    check_containers
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        check_wings "$attempts"
+    else
+        check_panel "$attempts"
+        if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+            check_sftp "$attempts"
+        fi
+    fi
+    if ((FAILED_CHECKS > 0)); then
+        warn "Checks failed: $FAILED_CHECKS"
+        return 1
+    fi
+    success "All checks passed"
+}
+
+# Calagopus is already installed at this point, so a failed check is a warning, not an error.
+# Checks are retried because a new HTTPS certificate can take up to a minute.
+run_post_install_checks() {
+    run_checks 12 || warn "Calagopus is installed, but some checks failed. Fix the problems above, then run the installer with --check to test again"
+}
+
+# ------------------------------------------------------------------------------
+# Updates
+# ------------------------------------------------------------------------------
+
+readonly ROLLBACK_IMAGE="calagopus-installer-rollback"
+UPDATE_BACKUP=""
+UPDATE_HAD_SFTP=false
+declare -A UPDATE_IMAGES=()
+
+installed_version() {
+    local service="web" program="panel-rs" version
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        service="wings" program="calagopus-wings"
+    fi
+    version=$(compose exec -T "$service" "$program" version </dev/null 2>/dev/null \
+        | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n 1 || true)
+    printf '%s' "${version:-unknown}"
+}
+
+wings_config_file() {
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        printf '%s/config/config.yml' "$INSTALL_DIR"
+    else
+        printf '%s/wings-config.yml' "$INSTALL_DIR"
+    fi
+}
+
+# Make the image names in compose.yml refer to the previous versions again.
+restore_images() {
+    local service
+    for service in "${!UPDATE_IMAGES[@]}"; do
+        # Skip images set to one exact version (name@sha256:...); they never change and cannot be tagged.
+        [[ ${UPDATE_IMAGES[$service]} != *@* ]] || continue
+        docker tag "${ROLLBACK_IMAGE}:${service}" "${UPDATE_IMAGES[$service]}" || return 1
+    done
+}
+
+forget_rollback_images() {
+    local service
+    for service in "${!UPDATE_IMAGES[@]}"; do
+        docker image rm "${ROLLBACK_IMAGE}:${service}" >/dev/null 2>&1 || true
+    done
+}
+
+# Bash ignores "set -e" in functions called from an "if", as the ones below are, so each step
+# must handle its own failure with "&&" or "|| return 1".
+backup_before_update() {
+    local config partial="${UPDATE_BACKUP}.partial"
+    config=$(wings_config_file)
+    install -d -m 700 "${INSTALL_DIR}/backups" "$partial" \
+        && cp -p "${INSTALL_DIR}/compose.yml" "$CONFIG_FILE" "$partial/" \
+        || return 1
+    if [[ -f $config ]]; then
+        cp -p "$config" "${partial}/wings-config.yml" || return 1
+    fi
+    if [[ $DEPLOYMENT_MODE != "wings" ]]; then
+        # A newer cache version may save this file in a format that the old version cannot read.
+        if [[ -f "${INSTALL_DIR}/cache/dump.rdb" ]]; then
+            cp -p "${INSTALL_DIR}/cache/dump.rdb" "$partial/" || return 1
+        fi
+        compose exec -T db pg_dump -U panel panel </dev/null | gzip > "${partial}/database.sql.gz" || return 1
+    fi
+    # Rename the folder only when the backup is complete, so an incomplete one is never restored.
+    mv "$partial" "$UPDATE_BACKUP"
+}
+
+# Restore into a separate database, then swap the two. If restoring fails, the current one is untouched.
+restore_database() {
+    local attempt
+    compose up -d --pull never db || return 1
+    for attempt in {1..30}; do
+        compose exec -T db pg_isready -q -U panel -d postgres </dev/null && break
+        ((attempt < 30)) || return 1
+        sleep 2
+    done
+    compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 \
+        -c 'DROP DATABASE IF EXISTS panel_restore' -c 'CREATE DATABASE panel_restore' </dev/null \
+        && gzip -dc "${UPDATE_BACKUP}/database.sql.gz" \
+            | compose exec -T db psql -q -U panel -d panel_restore -v ON_ERROR_STOP=1 --single-transaction >/dev/null \
+        && compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE IF EXISTS panel_old' \
+            -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'panel'" </dev/null >/dev/null \
+        && compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 --single-transaction \
+            -c 'ALTER DATABASE panel RENAME TO panel_old' -c 'ALTER DATABASE panel_restore RENAME TO panel' </dev/null \
+        && compose exec -T db psql -q -U panel -d postgres -c 'DROP DATABASE panel_old' </dev/null
+}
+
+# Restore the files and database that the new version may have changed.
+restore_backup() {
+    if [[ -f "${UPDATE_BACKUP}/wings-config.yml" ]]; then
+        cp -p "${UPDATE_BACKUP}/wings-config.yml" "$(wings_config_file)" || return 1
+    fi
+    if [[ $DEPLOYMENT_MODE != "wings" ]]; then
+        rm -f -- "${INSTALL_DIR}/cache/dump.rdb"
+        if [[ -f "${UPDATE_BACKUP}/dump.rdb" ]]; then
+            cp -p "${UPDATE_BACKUP}/dump.rdb" "${INSTALL_DIR}/cache/" || return 1
+        fi
+        restore_database || return 1
+    fi
+}
+
+updated_service_works() {
+    local service
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        wings_responds 60 || return 1
+    else
+        panel_responds 90 || return 1
+    fi
+    if $UPDATE_HAD_SFTP; then
+        sftp_responds 30 || return 1
+    fi
+    for service in $(compose config --services); do
+        [[ -n $(compose ps -q --status running "$service") ]] || return 1
+    done
+}
+
+rollback_update() {
+    local backup_note="your data was not changed"
+    # The rollback must always run to the end, so ignore Ctrl+C, a closed terminal and failed commands.
+    trap '' INT TERM HUP PIPE
+    trap - ERR
+    set +e
+    ROLLBACK_LOG="${UPDATE_BACKUP}.rollback.log"
+    warn "Rolling back to the previous version; this can take a few minutes"
+    compose stop
+    if [[ -d $UPDATE_BACKUP ]]; then
+        backup_note="backup kept in $UPDATE_BACKUP"
+    fi
+    if restore_images \
+        && { [[ ! -d $UPDATE_BACKUP ]] || restore_backup; } \
+        && compose up -d --pull never \
+        && updated_service_works; then
+        forget_rollback_images
+        rm -rf -- "${UPDATE_BACKUP}.partial"
+        die "$1; the previous version was restored ($backup_note)"
+    fi
+    die "$1, and the rollback did not succeed ($backup_note). See $ROLLBACK_LOG; the previous images are kept as $ROLLBACK_IMAGE"
+}
+
+update_installation() {
+    local service="web" name container_id old_version new_version changed=false
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        service="wings"
+    fi
+    compose config --quiet
+    if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+        wings_responds 5 || die "Wings is not responding; fix this before updating. To start it: cd $INSTALL_DIR && docker compose up -d. To find problems, run the installer with --check"
+    else
+        panel_responds 5 || die "the Panel is not responding; fix this before updating. To start it: cd $INSTALL_DIR && docker compose up -d. To find problems, run the installer with --check"
+    fi
+    if sftp_responds 1; then
+        UPDATE_HAD_SFTP=true
+    fi
+    old_version=$(installed_version)
+    info "Installed version: $old_version"
+
+    # Give the running images an extra name, so Docker keeps them for a rollback.
+    for name in $(compose config --services); do
+        container_id=$(compose ps -q "$name")
+        [[ -n $container_id ]] || die "the $name container is not running; start it before updating with: cd $INSTALL_DIR && docker compose up -d"
+        docker tag "$(docker inspect -f '{{.Image}}' "$container_id")" "${ROLLBACK_IMAGE}:${name}"
+        UPDATE_IMAGES[$name]=$(docker inspect -f '{{.Config.Image}}' "$container_id")
+        grep -Fxq "${UPDATE_IMAGES[$name]}" <<< "$(compose config --images)" \
+            || die "compose.yml was changed after the $name container started; apply the change before updating with: cd $INSTALL_DIR && docker compose up -d"
+    done
+
+    info "Downloading the latest images"
+    if ! compose pull; then
+        restore_images
+        forget_rollback_images
+        die "could not download the new images; nothing was changed"
+    fi
+    for name in "${!UPDATE_IMAGES[@]}"; do
+        if [[ $(docker image inspect -f '{{.Id}}' "${UPDATE_IMAGES[$name]}") \
+            != $(docker image inspect -f '{{.Id}}' "${ROLLBACK_IMAGE}:${name}") ]]; then
+            changed=true
+        fi
+    done
+    if ! $changed; then
+        forget_rollback_images
+        success "Already up to date"
+        return 0
+    fi
+
+    UPDATE_BACKUP="${INSTALL_DIR}/backups/update-$(date -u +%Y%m%dT%H%M%SZ)"
+    trap 'rollback_update "the update was interrupted"' INT TERM HUP
+    info "Stopping ${service} and backing up to $UPDATE_BACKUP"
+    if ! compose stop "$service" || ! backup_before_update; then
+        rollback_update "the backup failed, so the update was not started"
+    fi
+
+    info "Starting the new version"
+    if ! compose up -d || ! updated_service_works; then
+        compose logs --no-color --tail 50 "$service" >&2 || true
+        rollback_update "the new version did not start correctly"
+    fi
+    trap - INT TERM HUP
+    forget_rollback_images
+
+    new_version=$(installed_version)
+    success "Updated from $old_version to $new_version; backup kept in $UPDATE_BACKUP"
+    if [[ $IMAGE_VARIANT == "heavy" && $new_version == "$old_version" ]]; then
+        info "The Panel still shows the old version because the Heavy image must rebuild itself first; follow the progress under Admin > Extensions in the Panel"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1621,7 +2042,7 @@ switch_to_heavy() {
     docker compose version >/dev/null
 
     local image current_tag heavy_tag backup temporary timestamp mount
-    image=$(grep -E '^[[:space:]]*image:[[:space:]]*ghcr\.io/calagopus/panel:' "${INSTALL_DIR}/compose.yml" \
+    image=$(grep -E '^[[:space:]]*image:[[:space:]]*(ghcr\.io/)?calagopus/panel:' "${INSTALL_DIR}/compose.yml" \
         | head -n 1 | awk '{print $2}' || true)
     [[ -n $image ]] || die "could not identify the Calagopus Panel image in compose.yml"
     current_tag=${image##*:}
@@ -1647,7 +2068,7 @@ switch_to_heavy() {
     cp -p "${INSTALL_DIR}/compose.yml" "$backup"
     cp -p "${INSTALL_DIR}/compose.yml" "$temporary"
     chmod 600 "$backup" "$temporary"
-    sed -i "s#image:[[:space:]]*${image}#image: ghcr.io/calagopus/panel:${heavy_tag}#" "$temporary"
+    sed -i "s#image:[[:space:]]*${image}#image: ${image%:*}:${heavy_tag}#" "$temporary"
 
     for mount in \
         './build/binaries:/app/binaries' \
@@ -1663,7 +2084,7 @@ switch_to_heavy() {
     done
 
     docker compose -f "$temporary" config --quiet
-    info "Pulling ghcr.io/calagopus/panel:$heavy_tag before the brief restart"
+    info "Pulling ${image%:*}:$heavy_tag before the brief restart"
     docker compose -f "$temporary" pull web
     (cd "$INSTALL_DIR" && docker compose down)
     mv "$temporary" "${INSTALL_DIR}/compose.yml"
@@ -1695,6 +2116,22 @@ main() {
     parse_options "$@"
     [[ $EUID -eq 0 ]] || die "run this installer as root (for example: sudo bash install.sh)"
     print_banner
+
+    if $UPDATE || $CHECK_ONLY; then
+        if $FINISH_ONLY || $SWITCH_TO_HEAVY || { $UPDATE && $CHECK_ONLY; }; then
+            die "use only one of --update, --check, --finish and --switch-to-heavy"
+        fi
+        load_installation
+        if $UPDATE; then
+            check_host
+            update_installation
+            run_checks 12 || die "the update was installed, but some checks failed; see the warnings above"
+        else
+            # Retry for a few seconds, in case a container has only just restarted.
+            run_checks 3 || exit 1
+        fi
+        return
+    fi
 
     if $SWITCH_TO_HEAVY; then
         [[ $FINISH_ONLY == false ]] || die "--switch-to-heavy and --finish cannot be combined"
@@ -1734,6 +2171,7 @@ main() {
             fi
             wait_for_wings
             publish_wings
+            run_post_install_checks
             print_wings_summary
             return
         fi
@@ -1747,6 +2185,7 @@ main() {
         wait_for_panel
         bootstrap_admin
         publish_panel
+        run_post_install_checks
         print_panel_summary
         return
     fi
@@ -1774,6 +2213,7 @@ main() {
         prepare_wings_stack
         wait_for_wings
         publish_wings
+        run_post_install_checks
         print_wings_summary
         return
     fi
@@ -1782,6 +2222,7 @@ main() {
     wait_for_panel
     bootstrap_admin
     publish_panel
+    run_post_install_checks
     print_panel_summary
 }
 

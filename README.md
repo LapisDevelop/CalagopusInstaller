@@ -29,6 +29,8 @@ Answer the prompts and the installer handles the rest.
 - Automatic Docker, networking, HTTPS, DNS, and active-UFW setup
 - Automatic first-administrator creation with public registration left disabled
 - [Safe resume](#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
+- [Updates](#update-an-existing-installation) with automatic backup and rollback
+- [Health checks](#check-an-installation) for the Panel, Wings, HTTPS, and SFTP
 
 ## Supported systems
 
@@ -147,6 +149,33 @@ curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/mai
 
 The conversion preserves existing data and the encryption key, backs up the Compose file, and rolls back if Heavy fails to start.
 
+## Update an existing installation
+
+For an installation made with this installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --update
+```
+
+The update backs up the configuration and Panel database to `backups/` in the install directory, and rolls back if the new version fails to start. Expect a short downtime while it runs.
+
+If both Panel and Wings are installed, add `--panel-only` or `--wings-only`, and update the Panel first. Separate Panel and Wings hosts should be kept on the same version.
+
+On the Heavy image with extensions, the Panel may keep running the old version until they are rebuilt.
+
+> [!NOTE]
+> Old backups are not deleted automatically. Panel backups contain your encryption key, so keep them private.
+
+## Check an installation
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --check
+```
+
+Checks the containers, Panel, Wings, HTTPS, and SFTP without changing anything. The same checks run after every installation and update.
+
+The checks run on the server itself, so they won't notice ports blocked by your hosting provider's firewall.
+
 ## Compatibility testing
 
 A system is marked as tested (and working) only after a complete fresh-machine installation passes.
@@ -157,7 +186,7 @@ A system is marked as tested (and working) only after a complete fresh-machine i
 | Ubuntu 26.04 LTS     | ✅ Tested       |
 | Ubuntu 24.04 LTS     | ✅ Tested       |
 | Ubuntu 22.04 LTS     | ✅ Tested       |
-| Debian 13 (Trixie)   | ⌚ To test      |
+| Debian 13 (Trixie)   | ✅ Tested       |
 | Debian 12 (Bookworm) | ⌚ To test      |
 | Debian 11 (Bullseye) | ⌚ To test      |
 
@@ -192,14 +221,15 @@ There may be more features added to the installer in the future; Some planned im
 
 ### Post-install checks
 
-- [ ] Check Panel health and HTTPS
-- [ ] Check Wings pairing and connectivity
-- [ ] Check SFTP and public game ports
+- [x] Check Panel health and HTTPS
+- [x] Check Wings pairing and connectivity
+- [x] Check SFTP
+- [ ] Check public game ports
 
 ### Safe updates
 
-- [ ] Update Panel and Wings
-- [ ] Verify the update and roll back failed updates
+- [x] Update Panel and Wings
+- [x] Verify the update and roll back failed updates
 
 The Panel's own PostgreSQL database is already created during installation. The [optional database-host work](#optional-services-and-panel-settings) is for databases used by hosted game servers.
 
