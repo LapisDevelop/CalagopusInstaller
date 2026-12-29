@@ -26,9 +26,10 @@ Answer the prompts and the installer handles the rest.
 - Guided or [unattended installation](#unattended-installation) from one command
 - All-in-One, Panel-only, and Wings-only deployment modes
 - Basic or extension-ready (Heavy) Panel images, including [later conversion](#switch-an-existing-installation-to-heavy)
-- Automatic Docker, networking, HTTPS, DNS, and active-UFW setup
+- Automatic Docker, networking, HTTPS, and active-UFW setup, with a DNS check
 - Automatic first-administrator creation with public registration left disabled
 - [Safe resume](#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
+- [Automatic pairing](#pair-wings-with-the-panel) of standalone Wings with the Panel
 - [Updates](#update-an-existing-installation) with automatic backup and rollback
 - [Health checks](#check-an-installation) for the Panel, Wings, HTTPS, and SFTP
 
@@ -131,6 +132,43 @@ curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/mai
 
 Proxy Mode also requires `APP_ENABLE_WINGS_PROXY=true` on the Panel and the node's generated Wings Proxy URL as its Public URL.
 
+## Pair Wings with the Panel
+
+When installing standalone Wings, the installer can create the node in your Panel and pair it. This works with any Calagopus Panel, even if it wasn't installed with this installer.
+
+To pair Wings that was already installed with this installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --pair
+```
+
+This needs a Panel API key, created under **Account > API Keys** with these admin permissions:
+
+- `locations.read` and `locations.create`
+- `nodes.read`, `nodes.create`, `nodes.update`, and `nodes.reset-token`
+
+The key is never saved and isn't needed after pairing, so you can remove it from the Panel afterwards.
+
+For unattended pairing, add the Panel's address and key to the Wings-only commands above:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | \
+  sudo env CALAGOPUS_PANEL_API_KEY='replace-with-your-api-key' \
+  bash -s -- \
+    --wings-only \
+    --domain node.example.com \
+    --public-ip 203.0.113.20 \
+    --panel-url https://panel.example.com
+```
+
+Use `--location` and `--node-name` to choose the location and name. A location that doesn't exist is created. If the Panel has more than one location, `--location` is required for unattended pairing. In Wings Proxy Mode, the node's Public URL is set automatically.
+
+## Memory and disk limits
+
+For All-in-One and paired Wings, the installer asks how much of the host's memory and disk game servers can use. The default is 90% of each. For unattended installation, use `--memory-percent 80` and `--disk-percent 80`.
+
+The Panel uses these limits when placing new servers. You can change them later in the node's settings.
+
 ## Resume an interrupted installation
 
 ```bash
@@ -172,7 +210,7 @@ On the Heavy image with extensions, the Panel may keep running the old version u
 curl -fsSL https://raw.githubusercontent.com/LapisDevelop/CalagopusInstaller/main/install.sh | sudo bash -s -- --check
 ```
 
-Checks the containers, Panel, Wings, HTTPS, and SFTP without changing anything. The same checks run after every installation and update.
+Checks the containers, Panel, Wings, HTTPS, and SFTP without changing anything. The same checks run after every installation and update. If both Panel and Wings are installed, add `--panel-only` or `--wings-only`.
 
 The checks run on the server itself, so they won't notice ports blocked by your hosting provider's firewall.
 
@@ -196,10 +234,10 @@ There may be more features added to the installer in the future; Some planned im
 
 ### Panel and Wings setup
 
-- [ ] Create or select a location
-- [ ] Pair standalone Wings installations with the Panel
-- [ ] Configure the node and public addresses
-- [ ] Set memory and disk limits from the host's available resources
+- [x] Create or select a location
+- [x] Pair standalone Wings installations with the Panel
+- [x] Configure the node and public addresses
+- [x] Set memory and disk limits from the host's available resources
 - [ ] Configure the SFTP address and port
 - [ ] Create allocation IPs and port ranges
 - [ ] Automatically enable Wings Proxy Mode on a remote Panel

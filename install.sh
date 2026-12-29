@@ -8,6 +8,10 @@
 set -Eeuo pipefail
 umask 077
 
+# Work the same on servers set to another language.
+export LC_ALL=C.UTF-8
+unset LANGUAGE
+
 # `su` without a dash on Debian leaves the sbin directories out of PATH.
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
@@ -42,9 +46,21 @@ ADMIN_PASSWORD="${CALAGOPUS_ADMIN_PASSWORD:-}"
 ADMIN_NAMES_COLLECTED=false
 FINISH_ONLY=false
 SKIP_DNS_CHECK=false
+# Set when these were not given as options, so changing answers resets them.
+IP_DETECTED=false
+DNS_SKIP_TYPED=false
 SWITCH_TO_HEAVY=false
 UPDATE=false
 CHECK_ONLY=false
+# Pairing a standalone Wings node with its Panel. The API key is never saved.
+PAIR_ONLY=false
+PANEL_URL=""
+PANEL_API_KEY="${CALAGOPUS_PANEL_API_KEY:-}"
+NODE_NAME=""
+NODE_LOCATION=""
+# Memory and disk for game servers, in %; 90 if empty.
+MEMORY_PERCENT=""
+DISK_PERCENT=""
 ASKED_INTERACTIVELY=false
 # When the user chooses to change their answers, the earlier ones become the defaults.
 EDITING=false
@@ -157,7 +173,7 @@ read_password_masked() {
 
 on_error() {
     local exit_code=$?
-    # A failure inside $(...) would otherwise print this error more than once; only print it from the main script.
+    # Print the error once, not again for every $(...).
     ((BASH_SUBSHELL == 0)) || exit "$exit_code"
     printf '%sError:%s installation stopped at line %s (exit %s).\n' "$RED" "$RESET" "$1" "$exit_code" >&2
     printf 'Failed command: %s\n' "$2" >&2
@@ -182,13 +198,14 @@ Usage:
   sudo bash install.sh --switch-to-heavy
   sudo bash install.sh --update
   sudo bash install.sh --check
+  sudo bash install.sh --pair
 
 Options:
   --mode MODE             Deployment mode: aio, panel, or wings
   --aio                   Alias for --mode aio (Panel + integrated Wings)
   --panel-only            Alias for --mode panel
   --wings-only            Alias for --mode wings
-  --heavy                 Install a Panel image with extension support
+  --heavy                 Install a Panel image with extension support (default)
   --basic                 Install a smaller Panel image without extension builds
   --switch-to-heavy       Convert an existing basic Panel/AIO installation
   --domain HOSTNAME       Serve the Panel or Wings through Caddy with HTTPS
@@ -202,11 +219,18 @@ Options:
   --finish                Resume an interrupted install (and Panel publish step)
   --update                Update an installed Panel or Wings; rolls back on failure
   --check                 Check the health of an installed Panel or Wings
+  --pair                  Pair an installed standalone Wings with the Panel
+  --panel-url URL         Panel to pair Wings with (Wings only)
+  --node-name NAME        Node name in the Panel (default: the Wings domain or hostname)
+  --location NAME         Panel location for the node; created if it does not exist
+  --memory-percent N      Memory for game servers, in % of the total (default: 90)
+  --disk-percent N        Disk for game servers, in % of the total (default: 90)
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
 
 For unattended setup, set the CALAGOPUS_ADMIN_PASSWORD environment variable.
-It is never saved by the installer.
+For unattended pairing, set the CALAGOPUS_PANEL_API_KEY environment variable.
+They are never saved by the installer.
 EOF
 }
 
@@ -261,6 +285,32 @@ parse_options() {
             --finish) FINISH_ONLY=true; shift ;;
             --update) UPDATE=true; shift ;;
             --check) CHECK_ONLY=true; shift ;;
+            --pair) PAIR_ONLY=true; shift ;;
+            --panel-url)
+                (($# >= 2)) || die "--panel-url requires a URL"
+                PANEL_URL=$(normalize_panel_url "$2")
+                valid_panel_url "$PANEL_URL" || die "invalid Panel URL: $2"
+                shift 2 ;;
+            --node-name)
+                (($# >= 2)) || die "--node-name requires a name"
+                NODE_NAME=$(clean_input "$2")
+                valid_panel_name "$NODE_NAME" || die "the node name must contain 3-255 characters on one line"
+                shift 2 ;;
+            --location)
+                (($# >= 2)) || die "--location requires a name"
+                NODE_LOCATION=$(clean_input "$2")
+                valid_panel_name "$NODE_LOCATION" || die "the location name must contain 3-255 characters on one line"
+                shift 2 ;;
+            --memory-percent)
+                (($# >= 2)) || die "--memory-percent requires a number"
+                MEMORY_PERCENT=$(normalize_percent "$2")
+                valid_percent "$MEMORY_PERCENT" || die "--memory-percent must be a number from 1 to 100"
+                shift 2 ;;
+            --disk-percent)
+                (($# >= 2)) || die "--disk-percent requires a number"
+                DISK_PERCENT=$(normalize_percent "$2")
+                valid_percent "$DISK_PERCENT" || die "--disk-percent must be a number from 1 to 100"
+                shift 2 ;;
             --skip-dns-check) SKIP_DNS_CHECK=true; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option: $1" ;;
@@ -318,6 +368,22 @@ normalize_domain() {
     normalize_host "$1"
 }
 
+# Reduce a pasted Panel address to "https://host" or "https://host:port".
+normalize_panel_url() {
+    local value scheme="https" port=""
+    value=$(clean_input "$1")
+    value=${value,,}
+    [[ $value == http://* ]] && scheme="http"
+    value=${value#*://}
+    while [[ $value == /* ]]; do
+        value=${value#/}
+    done
+    value=${value%%[/?#\\]*}
+    value=${value##*@}
+    [[ $value == *:* ]] && port=":${value##*:}"
+    printf '%s://%s%s' "$scheme" "$(normalize_host "$value")" "$port"
+}
+
 # Also drop leading zeros so "010.0.0.1" matches DNS answers.
 normalize_ipv4() {
     local value a b c d
@@ -327,6 +393,13 @@ normalize_ipv4() {
         value="$((10#$a)).$((10#$b)).$((10#$c)).$((10#$d))"
     fi
     printf '%s' "$value"
+}
+
+# "80 %" becomes "80".
+normalize_percent() {
+    local value
+    value=$(clean_input "$1")
+    trim "${value%\%}"
 }
 
 normalize_mode() {
@@ -375,7 +448,23 @@ validate_ipv4() {
 }
 
 valid_domain() {
-    [[ ${#1} -le 253 && $1 =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$ ]]
+    [[ ${#1} -le 253 && $1 =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{0,58}[a-zA-Z0-9])$ ]]
+}
+
+valid_panel_url() {
+    local host port
+    [[ $1 =~ ^https?://([a-z0-9.-]+)(:([0-9]{1,5}))?$ ]] || return 1
+    host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]:-443}
+    ((10#$port >= 1 && 10#$port <= 65535)) || return 1
+    validate_ipv4 "$host" || valid_domain "$host"
+}
+
+valid_percent() {
+    [[ $1 =~ ^[1-9][0-9]{0,2}$ ]] && (($1 <= 100))
+}
+
+valid_panel_name() {
+    [[ $1 != *$'\n'* && ${#1} -ge 3 && ${#1} -le 255 ]]
 }
 
 valid_admin_username() {
@@ -464,12 +553,12 @@ EOF
                 3) DEPLOYMENT_MODE="wings"; break ;;
                 4)
                     if $EDITING; then
-                        warn "Choose 1, 2, or 3."
+                        warn "Choose one of the numbers above."
                         continue
                     fi
                     DEPLOYMENT_MODE="panel"; IMAGE_VARIANT="heavy"; SWITCH_TO_HEAVY=true; break
                     ;;
-                *) warn "Choose 1, 2, 3, or 4." ;;
+                *) warn "Choose one of the numbers above." ;;
             esac
         done
     fi
@@ -508,6 +597,10 @@ EOF
         IMAGE_VARIANT="basic"
     else
         [[ -z $WINGS_ACCESS_MODE ]] || die "--wings-proxy-mode applies only to Wings installations"
+        [[ -z $PANEL_URL && -z $NODE_NAME && -z $NODE_LOCATION ]] \
+            || die "--panel-url, --node-name and --location apply only to Wings installations"
+        [[ $DEPLOYMENT_MODE == "aio" || ( -z $MEMORY_PERCENT && -z $DISK_PERCENT ) ]] \
+            || die "--memory-percent and --disk-percent do not apply to Panel only, because it has no node"
     fi
 
     if [[ $DEPLOYMENT_MODE != "wings" && -z $IMAGE_VARIANT ]]; then
@@ -515,7 +608,7 @@ EOF
             IMAGE_VARIANT="heavy"
         else
             default="yes"
-            if [[ ${PREVIOUS[image]:-} == "basic" && ${PREVIOUS[mode]:-} != "wings" ]]; then
+            if [[ ${PREVIOUS[image]:-} == "basic" ]]; then
                 default="no"
             fi
             if confirm_default "Enable extension installation with the larger Heavy image?" "$default"; then
@@ -574,7 +667,7 @@ detect_host_address() {
     if [[ -z $PUBLIC_IP && ( $ACCESS_MODE == "ip" || $WINGS_ACCESS_MODE == "proxy" ) ]]; then
         candidate=$(route_source_ipv4 1.1.1.1 || true)
         if validate_ipv4 "$candidate" 2>/dev/null; then
-            PUBLIC_IP=$candidate
+            PUBLIC_IP=$candidate IP_DETECTED=true
         fi
     fi
 
@@ -582,7 +675,7 @@ detect_host_address() {
     if [[ -z $PUBLIC_IP ]] && command -v curl >/dev/null; then
         candidate=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
         if validate_ipv4 "$candidate" 2>/dev/null; then
-            PUBLIC_IP=$candidate
+            PUBLIC_IP=$candidate IP_DETECTED=true
         fi
     fi
 }
@@ -674,7 +767,7 @@ prompt_inputs() {
 
 prompt_admin_inputs() {
     local password_confirmation password_prompt default_username=${PREVIOUS[username]:-admin}
-    [[ $DEPLOYMENT_MODE != "wings" ]] || return
+    [[ $DEPLOYMENT_MODE != "wings" ]] || return 0
 
     if [[ -z $ADMIN_USERNAME ]]; then
         has_terminal || die "provide --admin-username for an unattended Panel install"
@@ -698,7 +791,7 @@ prompt_admin_inputs() {
             ADMIN_EMAIL=""
         done
     fi
-    if [[ $ADMIN_NAMES_COLLECTED == false && -z $ADMIN_FIRST_NAME ]] && has_terminal; then
+    if [[ $ADMIN_NAMES_COLLECTED == false && -z $ADMIN_FIRST_NAME ]] && $ASKED_INTERACTIVELY && has_terminal; then
         while true; do
             read_terminal -r -p "Administrator first name (optional, up to 255 characters)${PREVIOUS[first_name]:+ [${PREVIOUS[first_name]}, - to clear]}: " ADMIN_FIRST_NAME
             ADMIN_FIRST_NAME=$(clean_input "$ADMIN_FIRST_NAME")
@@ -711,7 +804,7 @@ prompt_admin_inputs() {
             ADMIN_FIRST_NAME=""
         done
     fi
-    if [[ $ADMIN_NAMES_COLLECTED == false && -z $ADMIN_LAST_NAME ]] && has_terminal; then
+    if [[ $ADMIN_NAMES_COLLECTED == false && -z $ADMIN_LAST_NAME ]] && $ASKED_INTERACTIVELY && has_terminal; then
         while true; do
             read_terminal -r -p "Administrator last name (optional, up to 255 characters)${PREVIOUS[last_name]:+ [${PREVIOUS[last_name]}, - to clear]}: " ADMIN_LAST_NAME
             ADMIN_LAST_NAME=$(clean_input "$ADMIN_LAST_NAME")
@@ -733,7 +826,6 @@ prompt_admin_inputs() {
         fi
         while true; do
             read_password_masked "$password_prompt" ADMIN_PASSWORD
-            ADMIN_PASSWORD=$(clean_input "$ADMIN_PASSWORD")
             if [[ -z $ADMIN_PASSWORD && -n ${PREVIOUS[password]:-} ]]; then
                 ADMIN_PASSWORD=${PREVIOUS[password]}
                 break
@@ -753,6 +845,79 @@ prompt_admin_inputs() {
     validate_admin_inputs
 }
 
+# Ask how to pair Wings with a Panel.
+prompt_pairing_inputs() {
+    local default="yes"
+    if [[ -z $PANEL_URL ]]; then
+        # Without --panel-url, an unattended installation leaves Wings waiting to be paired.
+        if ! $PAIR_ONLY; then
+            if ! $ASKED_INTERACTIVELY || ! has_terminal; then
+                [[ -z $NODE_NAME && -z $NODE_LOCATION && -z $PANEL_API_KEY && -z $MEMORY_PERCENT && -z $DISK_PERCENT ]] || die "to pair this node, also provide --panel-url"
+                return 0
+            fi
+            [[ ${PREVIOUS[pair]:-} == "no" ]] && default="no"
+            confirm_default "Pair this node with your Panel automatically?" "$default" || return 0
+        fi
+        has_terminal || die "--pair requires --panel-url"
+        install_pairing_tools
+        while true; do
+            read_terminal -r -p "Panel address (for example https://panel.example.com)${PREVIOUS[panel_url]:+ [${PREVIOUS[panel_url]}]}: " PANEL_URL
+            PANEL_URL=$(normalize_panel_url "${PANEL_URL:-${PREVIOUS[panel_url]:-}}")
+            if ! valid_panel_url "$PANEL_URL"; then
+                warn "Enter the address you use to open the Panel, e.g., https://panel.example.com."
+            elif panel_answers; then
+                break
+            else
+                warn "Cannot use this address: $(panel_problem)"
+                if [[ $PANEL_STATUS == "000" && $PANEL_URL == https://* ]]; then
+                    info "If your Panel does not use HTTPS, start the address with http://"
+                fi
+            fi
+            PANEL_URL=""
+        done
+    else
+        install_pairing_tools
+        panel_answers || die "cannot pair with the Panel: $(panel_problem); use --panel-url to give the right address"
+    fi
+    if [[ -z $PANEL_API_KEY ]] && ! has_terminal; then
+        die "set CALAGOPUS_PANEL_API_KEY to pair this node with the Panel"
+    fi
+    ask_panel_api_key
+    prompt_node_details || die "cannot pair with the Panel; fix the problem above and try again"
+    prompt_node_limits
+}
+
+total_memory_mib() { awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo; }
+
+# Size of the disk that holds the game servers.
+total_disk_mib() {
+    local path="/var/lib/calagopus-wings"
+    [[ -d $path ]] || path="/var/lib"
+    df -Pk "$path" | awk 'NR == 2 {print int($2 / 1024)}'
+}
+
+node_memory_mib() { printf '%s' "$(($(total_memory_mib) * ${MEMORY_PERCENT:-90} / 100))"; }
+node_disk_mib() { printf '%s' "$(($(total_disk_mib) * ${DISK_PERCENT:-90} / 100))"; }
+
+# ask_percent VARIABLE NAME TOTAL_MIB DEFAULT
+ask_percent() {
+    local answer
+    while true; do
+        read_terminal -r -p "$2 for game servers, in % of this server's $(awk -v mib="$3" 'BEGIN {printf "%.1f", mib / 1024}') GiB [$4]: " answer
+        answer=$(normalize_percent "$answer")
+        answer=${answer:-$4}
+        valid_percent "$answer" && break
+        warn "Enter a number from 1 to 100."
+    done
+    printf -v "$1" '%s' "$answer"
+}
+
+prompt_node_limits() {
+    $ASKED_INTERACTIVELY && has_terminal || return 0
+    [[ -n $MEMORY_PERCENT ]] || ask_percent MEMORY_PERCENT "Memory" "$(total_memory_mib)" "${PREVIOUS[memory_percent]:-90}"
+    [[ -n $DISK_PERCENT ]] || ask_percent DISK_PERCENT "Disk" "$(total_disk_mib)" "${PREVIOUS[disk_percent]:-90}"
+}
+
 # Save only the details needed to resume safely.
 write_config() {
     {
@@ -770,6 +935,14 @@ write_config() {
             printf 'ADMIN_EMAIL=%q\n' "$ADMIN_EMAIL"
             printf 'ADMIN_FIRST_NAME=%q\n' "$ADMIN_FIRST_NAME"
             printf 'ADMIN_LAST_NAME=%q\n' "$ADMIN_LAST_NAME"
+        elif [[ -n $PANEL_URL ]]; then
+            printf 'PANEL_URL=%q\n' "$PANEL_URL"
+            printf 'NODE_NAME=%q\n' "$NODE_NAME"
+            printf 'NODE_LOCATION=%q\n' "$NODE_LOCATION"
+        fi
+        if [[ -n $MEMORY_PERCENT || -n $DISK_PERCENT ]]; then
+            printf 'MEMORY_PERCENT=%q\n' "$MEMORY_PERCENT"
+            printf 'DISK_PERCENT=%q\n' "$DISK_PERCENT"
         fi
     } > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
@@ -777,9 +950,17 @@ write_config() {
 
 load_config() {
     [[ -f $CONFIG_FILE ]] || die "installer configuration is missing; run the initial install first"
+    # Node options given now replace the saved ones.
+    local new_panel_url=$PANEL_URL new_node_name=$NODE_NAME new_node_location=$NODE_LOCATION
+    local new_memory_percent=$MEMORY_PERCENT new_disk_percent=$DISK_PERCENT
     # Values are validated before this root-only file is written.
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
+    PANEL_URL=${new_panel_url:-$PANEL_URL}
+    NODE_NAME=${new_node_name:-$NODE_NAME}
+    NODE_LOCATION=${new_node_location:-$NODE_LOCATION}
+    MEMORY_PERCENT=${new_memory_percent:-$MEMORY_PERCENT}
+    DISK_PERCENT=${new_disk_percent:-$DISK_PERCENT}
     DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-aio}
     IMAGE_VARIANT=${IMAGE_VARIANT:-basic}
     if [[ $DEPLOYMENT_MODE == "wings" && -z $WINGS_ACCESS_MODE ]]; then
@@ -928,7 +1109,13 @@ check_ports_free() {
 # Returns 1 when the user wants to change their answers.
 confirm_install() {
     $ASKED_INTERACTIVELY && has_terminal || return 0
-    local mode_name address
+    local mode_name address limits=""
+    if [[ $DEPLOYMENT_MODE == "aio" || -n $PANEL_URL ]]; then
+        if [[ -n $NODE_NAME && -n $NODE_LOCATION ]]; then
+            limits=$'\n'"  Node:         ${NODE_NAME} in ${NODE_LOCATION}"
+        fi
+        limits+=$'\n'"  Node limits:  ${MEMORY_PERCENT:-90}% memory, ${DISK_PERCENT:-90}% disk"
+    fi
     case "$DEPLOYMENT_MODE" in
         aio) mode_name="All-in-One (Panel + Wings)" ;;
         panel) mode_name="Panel only" ;;
@@ -949,6 +1136,7 @@ ${BOLD}Review your choices:${RESET}
   Install:      ${mode_name}
   Address:      ${address}
   Server IPv4:  ${PUBLIC_IP}
+  Pair with:    ${PANEL_URL:-nothing yet (pair it by hand later)}${limits}
   Install dir:  ${INSTALL_DIR}
 
 EOF
@@ -960,12 +1148,12 @@ ${BOLD}Review your choices:${RESET}
   Image:        ${IMAGE_VARIANT^}
   Address:      ${address}
   Server IPv4:  ${PUBLIC_IP}
-  Admin:        ${ADMIN_USERNAME} <${ADMIN_EMAIL}>
+  Admin:        ${ADMIN_USERNAME} <${ADMIN_EMAIL}>${limits}
   Install dir:  ${INSTALL_DIR}
 
 EOF
     fi
-    confirm_default_yes "Start the installation? (Ctrl+C to quit)"
+    confirm_default_yes "Start the installation? (n to change your answers, Ctrl+C to quit)"
 }
 
 # Keep the current answers as defaults and ask every question again.
@@ -977,6 +1165,11 @@ start_editing() {
     fi
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
         PREVIOUS[wings_access]=$WINGS_ACCESS_MODE
+        PREVIOUS[pair]="no"
+        if [[ -n $PANEL_URL ]]; then
+            PREVIOUS[pair]="yes"
+            PREVIOUS[panel_url]=$PANEL_URL
+        fi
     else
         PREVIOUS[image]=$IMAGE_VARIANT
         PREVIOUS[access]=$ACCESS_MODE
@@ -989,6 +1182,15 @@ start_editing() {
     DEPLOYMENT_MODE="" IMAGE_VARIANT="" ACCESS_MODE="" WINGS_ACCESS_MODE="" DOMAIN=""
     ADMIN_USERNAME="" ADMIN_EMAIL="" ADMIN_FIRST_NAME="" ADMIN_LAST_NAME="" ADMIN_PASSWORD=""
     ADMIN_NAMES_COLLECTED=false
+    if $IP_DETECTED; then PUBLIC_IP="" IP_DETECTED=false; fi
+    if $DNS_SKIP_TYPED; then SKIP_DNS_CHECK=false DNS_SKIP_TYPED=false; fi
+    # These can be set without pairing being chosen.
+    if [[ -n $PANEL_API_KEY ]]; then PREVIOUS[panel_api_key]=$PANEL_API_KEY; fi
+    if [[ -n $NODE_NAME ]]; then PREVIOUS[node_name]=$NODE_NAME; fi
+    if [[ -n $NODE_LOCATION ]]; then PREVIOUS[node_location]=$NODE_LOCATION; fi
+    if [[ -n $MEMORY_PERCENT ]]; then PREVIOUS[memory_percent]=$MEMORY_PERCENT; fi
+    if [[ -n $DISK_PERCENT ]]; then PREVIOUS[disk_percent]=$DISK_PERCENT; fi
+    PANEL_URL="" PANEL_API_KEY="" NODE_NAME="" NODE_LOCATION="" MEMORY_PERCENT="" DISK_PERCENT=""
     EDITING=true
     printf '\n'
     info "Change any answer, or press Enter to keep the current one shown in [brackets]"
@@ -1000,7 +1202,7 @@ clock_is_synchronized() {
 }
 
 ensure_system_clock() {
-    command -v timedatectl >/dev/null && command -v systemctl >/dev/null || return
+    command -v timedatectl >/dev/null && command -v systemctl >/dev/null || return 0
     clock_is_synchronized && return
 
     info "Synchronizing the system clock before installing Calagopus; this may take a few seconds"
@@ -1045,6 +1247,7 @@ install_docker() {
             printf 'Architectures: %s\n' "$architecture"
             printf 'Signed-By: /etc/apt/keyrings/docker.asc\n'
         } > /etc/apt/sources.list.d/docker.sources
+        chmod 644 /etc/apt/sources.list.d/docker.sources
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
     else
@@ -1073,6 +1276,8 @@ install_prerequisites() {
     local -a host_tools=(ca-certificates curl)
     if [[ $DEPLOYMENT_MODE != "wings" ]]; then
         host_tools+=(openssl jq)
+    elif [[ -n $PANEL_URL ]]; then
+        host_tools+=(jq)
     fi
     [[ $ACCESS_MODE == "domain" ]] && host_tools+=(dnsutils)
 
@@ -1110,7 +1315,7 @@ prepare_panel_stack() {
     local downloaded panel_key database_password timezone
     downloaded=$(mktemp "${INSTALL_DIR}/compose.yml.download.XXXXXX")
     curl -fL --retry 3 --proto '=https' --tlsv1.2 "${PANEL_COMPOSE_BASE_URL}/${compose_name}" -o "$downloaded"
-    # Calagopus publishes identical images on Docker Hub (no prefix) and ghcr.io; accept either name.
+    # The same images are on Docker Hub and ghcr.io.
     grep -Eq "^[[:space:]]*image: (ghcr\.io/)?calagopus/panel:${expected_tag}[[:space:]]*$" "$downloaded" \
         || die "downloaded file is not the expected $deployment_label compose stack"
     if [[ $IMAGE_VARIANT == "heavy" ]]; then
@@ -1212,7 +1417,7 @@ panel_responds() {
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8000 2>/dev/null || true)
         if [[ $status =~ ^(200|301|302|303|307|308)$ ]]; then
-            # The 0 is required: during a rollback after Ctrl+C, a plain "return" would report failure.
+            # The 0 is needed during a rollback after Ctrl+C.
             return 0
         fi
         sleep 2
@@ -1272,10 +1477,26 @@ admin_login_json() {
         | jq -Rs 'split("\u0000") as $value | {user: $value[0], password: $value[1], captcha: ""}'
 }
 
+# Set how much memory and disk the All-in-One's game servers can use.
+set_integrated_node_limits() {
+    local cookie_jar=$1 api="http://127.0.0.1:8000/api/admin/nodes" uuid memory disk
+    memory=$(node_memory_mib)
+    disk=$(node_disk_mib)
+    uuid=$(curl -sS --max-time 15 -b "$cookie_jar" "$api" \
+        | jq -r 'if .nodes.total == 1 then .nodes.data[0].uuid else empty end' || true)
+    if [[ -n $uuid ]] && printf '{"memory": %s, "disk": %s}' "$memory" "$disk" \
+        | curl -fsS --max-time 15 -o /dev/null -b "$cookie_jar" -X PATCH \
+            -H 'Content-Type: application/json' --data-binary @- "${api}/${uuid}"; then
+        success "Game servers can use $memory MiB memory and $disk MiB disk"
+    else
+        warn "Could not set the memory and disk limits; set them in the Panel under Admin > Nodes"
+    fi
+}
+
 bootstrap_admin() {
     local state status account_status user_count payload http_status cookie_jar response_file settings_payload
     state=$(cat "$STATE_FILE" 2>/dev/null || true)
-    [[ $state != "published" && $state != "admin-created" ]] || return
+    [[ $state != "published" && $state != "admin-created" ]] || return 0
 
     prompt_admin_inputs
     command -v jq >/dev/null || {
@@ -1334,6 +1555,8 @@ bootstrap_admin() {
     unset settings_payload ADMIN_PASSWORD
     [[ $http_status == "200" ]] \
         || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
+
+    [[ $DEPLOYMENT_MODE != "aio" ]] || set_integrated_node_limits "$cookie_jar"
 
     status=$(admin_database_status)
     [[ ${status%%|*} == "admin" ]] || die "the initial account was not stored as an administrator"
@@ -1414,7 +1637,7 @@ preflight_dns() {
         answer=$(clean_input "$answer")
         case "${answer,,}" in
             s|skip)
-                SKIP_DNS_CHECK=true
+                SKIP_DNS_CHECK=true DNS_SKIP_TYPED=true
                 warn "Continuing without DNS verification; HTTPS will not work until DNS is fixed"
                 return
                 ;;
@@ -1465,13 +1688,36 @@ add_wings_trusted_proxy() {
     (cd "$INSTALL_DIR" && docker compose config --quiet && docker compose up -d)
 }
 
+check_domain_free() {
+    local upstream="127.0.0.1:8000"
+    [[ $DEPLOYMENT_MODE != "wings" ]] || upstream="127.0.0.1:8080"
+    if [[ -n $DOMAIN ]] && grep -qxF "$DOMAIN {" <<< "$(other_caddy_sites "$upstream")"; then
+        die "$DOMAIN is already used on this server; Panel and Wings need different domains"
+    fi
+}
+
+# Print the sites in the Caddyfile that do not lead to this address.
+other_caddy_sites() {
+    [[ -f /etc/caddy/Caddyfile ]] || return 0
+    awk -v upstream="$1" '
+        /^[^ \t#{}].*\{$/ { site = 1; block = ""; ours = 0 }
+        site { block = block $0 "\n"; if ($1 == "reverse_proxy" && $2 == upstream) ours = 1 }
+        site && /^\}/ { if (!ours) printf "%s\n", block; site = 0 }
+    ' /etc/caddy/Caddyfile
+}
+
 install_caddy() {
-    local upstream=${1:-127.0.0.1:8000} had_caddy=false
+    local upstream=${1:-127.0.0.1:8000} had_caddy=false email=$ADMIN_EMAIL other_sites=""
     command -v caddy >/dev/null && had_caddy=true
     if $had_caddy && [[ -s /etc/caddy/Caddyfile ]] \
         && [[ ! -f "${INSTALL_DIR}/.installer-caddy-owned" ]] \
         && ! grep -Eq 'Managed by the Calagopus (AIO )?installer' /etc/caddy/Caddyfile; then
         die "Caddy already has a configuration; refusing to overwrite /etc/caddy/Caddyfile"
+    fi
+    # Keep the other site when Panel and Wings share this server.
+    if grep -Eqs 'Managed by the Calagopus (AIO )?installer' /etc/caddy/Caddyfile; then
+        other_sites=$(other_caddy_sites "$upstream")
+        email=${email:-$(sed -n 's/^    email //p' /etc/caddy/Caddyfile)}
     fi
 
     info "Installing and configuring Caddy"
@@ -1489,20 +1735,22 @@ install_caddy() {
             printf 'Components: main\n'
             printf 'Signed-By: /etc/apt/keyrings/caddy.asc\n'
         } > /etc/apt/sources.list.d/caddy-stable.sources
+        chmod 644 /etc/apt/sources.list.d/caddy-stable.sources
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
     fi
     {
         printf '# Managed by the Calagopus installer\n'
         # An ACME email lets Caddy fall back to ZeroSSL if Let's Encrypt fails.
-        if [[ $ADMIN_EMAIL =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
-            printf '{\n    email %s\n}\n\n' "$ADMIN_EMAIL"
+        if [[ $email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
+            printf '{\n    email %s\n}\n\n' "$email"
         fi
+        [[ -z $other_sites ]] || printf '%s\n\n' "$other_sites"
         printf '%s {\n' "$DOMAIN"
         printf '    reverse_proxy %s\n' "$upstream"
         printf '}\n'
     } > /etc/caddy/Caddyfile
-    # Files created by this script are readable only by root, but Caddy runs as its own user and must read this one.
+    # Caddy runs as its own user and must be able to read this.
     chmod 644 /etc/caddy/Caddyfile
     caddy validate --config /etc/caddy/Caddyfile
     systemctl enable --now caddy
@@ -1511,7 +1759,7 @@ install_caddy() {
 
 configure_ufw() {
     command -v ufw >/dev/null || return 0
-    # Read the full ufw output first; piping it into grep -q can wrongly report UFW as inactive.
+    # Piping ufw straight into grep -q can wrongly report it as inactive.
     grep -q '^Status: active' <<< "$(ufw status)" || return 0
     info "Adding required rules to the active UFW firewall"
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
@@ -1534,7 +1782,7 @@ configure_ufw() {
 }
 
 publish_wings() {
-    [[ $(cat "$STATE_FILE" 2>/dev/null || true) != "published" ]] || return
+    [[ $(cat "$STATE_FILE" 2>/dev/null || true) != "published" ]] || return 0
     if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
         check_dns
         add_wings_trusted_proxy
@@ -1571,9 +1819,7 @@ publish_panel() {
 
 FAILED_CHECKS=0
 
-# Log file for Docker Compose messages during a rollback; empty at any other time.
-# While it is set, compose() also detaches Docker Compose from the terminal, so that
-# pressing Ctrl+C or losing the SSH connection cannot stop a rollback halfway.
+# Log file used during a rollback. While set, Ctrl+C or a lost SSH connection cannot stop Docker Compose.
 ROLLBACK_LOG=""
 
 compose() {
@@ -1589,7 +1835,7 @@ check_failed() {
     warn "$1"
 }
 
-# Find the existing installation and load its saved settings. Used by --update and --check.
+# Find the existing installation and load its saved settings.
 load_installation() {
     if [[ -z $DEPLOYMENT_MODE ]]; then
         if [[ -f "${PANEL_INSTALL_DIR}/compose.yml" && -f "${WINGS_INSTALL_DIR}/compose.yml" ]]; then
@@ -1611,7 +1857,7 @@ load_installation() {
     fi
 }
 
-# Wings is running if it answers at all, over HTTP or HTTPS and with any status code.
+# Any answer means Wings is running.
 wings_responds() {
     local attempts=$1 attempt
     for ((attempt = 1; attempt <= attempts; attempt++)); do
@@ -1624,13 +1870,21 @@ wings_responds() {
     return 1
 }
 
-# Until it is paired with a Panel, Wings shows "waiting to be paired" on its web page.
+# Wings says this on its web page until it is paired.
 wings_awaits_pairing() {
     grep -q 'waiting to be paired' <<< "$(curl -s --max-time 3 http://127.0.0.1:8080/ 2>/dev/null || true)"
 }
 
-# An open port is not enough: Docker accepts connections even if SFTP inside the container is down.
-# A working SFTP server always starts by sending text that begins with "SSH-".
+wings_is_paired() {
+    [[ -s "${INSTALL_DIR}/config/config.yml" ]] && ! wings_awaits_pairing
+}
+
+# The Panel address in the Wings configuration.
+wings_panel_address() {
+    sed -n "s/^remote:[[:space:]]*//p" "${INSTALL_DIR}/config/config.yml" 2>/dev/null | tr -d "\"'\r" || true
+}
+
+# Docker keeps the port open even if SFTP is down, so look for its "SSH-" greeting.
 sftp_responds() {
     local attempts=$1 attempt greeting
     for ((attempt = 1; attempt <= attempts; attempt++)); do
@@ -1642,8 +1896,9 @@ sftp_responds() {
 }
 
 check_containers() {
-    local service container_id status
-    for service in $(compose config --services); do
+    local services service container_id status
+    services=$(compose config --services) || { check_failed "compose.yml in $INSTALL_DIR is not valid"; return 0; }
+    for service in $services; do
         container_id=$(compose ps -aq "$service" | head -n 1)
         status="missing"
         if [[ -n $container_id ]]; then
@@ -1657,20 +1912,19 @@ check_containers() {
     done
 }
 
-# Request the domain from Caddy on this server (127.0.0.1) instead of through the internet,
-# because on some networks a server cannot connect to its own public IP address.
+# Ask Caddy locally, because some servers cannot reach their own public IP.
 check_https() {
     local attempts=$1 attempt problem="" result=""
     if ! $SKIP_DNS_CHECK; then
         problem=$(dns_problem)
     fi
     for ((attempt = 1; attempt <= attempts; attempt++)); do
-        # result becomes the HTTP status code, or curl's error message (for example, an invalid certificate).
+        # result is the HTTP status code or curl's error.
         result=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
             --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" 2>&1 || true)
         if [[ $result =~ ^[234][0-9][0-9]$ ]]; then
             success "HTTPS works for $DOMAIN"
-            # HTTPS works, so the DNS difference may be intentional (for example, Cloudflare); only warn.
+            # HTTPS works, so this may be intentional (for example, Cloudflare).
             [[ -z $problem ]] || warn "$problem"
             return 0
         fi
@@ -1691,7 +1945,7 @@ check_panel() {
         check_https "$attempts"
         return 0
     fi
-    # On some networks a server cannot connect to its own public IP address, so use its local address.
+    # Some servers cannot reach their own public IP.
     address=$(route_source_ipv4 1.1.1.1 || true)
     address=${address:-$PUBLIC_IP}
     if curl -s -o /dev/null --max-time 5 "http://${address}:8000/"; then
@@ -1724,7 +1978,7 @@ check_wings() {
         return 0
     fi
     check_sftp "$attempts"
-    panel_address=$(sed -n "s/^remote:[[:space:]]*//p" "${INSTALL_DIR}/config/config.yml" 2>/dev/null | tr -d "\"'\r" || true)
+    panel_address=$(wings_panel_address)
     if [[ -z $panel_address ]]; then
         check_failed "Could not find the Panel address in ${INSTALL_DIR}/config/config.yml"
     elif curl -s -o /dev/null --max-time 5 "$panel_address"; then
@@ -1734,7 +1988,7 @@ check_wings() {
     fi
 }
 
-# Run every check, even after one fails, so all problems are shown at once. Returns 1 if any failed.
+# Run every check, even after one fails.
 run_checks() {
     local attempts=${1:-1}
     FAILED_CHECKS=0
@@ -1755,10 +2009,353 @@ run_checks() {
     success "All checks passed"
 }
 
-# Calagopus is already installed at this point, so a failed check is a warning, not an error.
-# Checks are retried because a new HTTPS certificate can take up to a minute.
+# Retried because a new HTTPS certificate can take up to a minute.
 run_post_install_checks() {
     run_checks 12 || warn "Calagopus is installed, but some checks failed. Fix the problems above, then run the installer with --check to test again"
+}
+
+# ------------------------------------------------------------------------------
+# Pairing Wings with a Panel
+# ------------------------------------------------------------------------------
+
+PANEL_STATUS=""
+PANEL_RESPONSE=""
+
+# Needed to read the Panel's nodes and locations.
+install_pairing_tools() {
+    command -v curl >/dev/null && command -v jq >/dev/null && return 0
+    info "Installing curl and jq to talk to the Panel"
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl jq >/dev/null
+}
+
+# panel_api METHOD PATH [JSON]
+# The key is passed this way to keep it out of the process list.
+panel_api() {
+    local method=$1 path=$2 body=${3:-} output
+    local -a options=(-sS --connect-timeout 10 --max-time 45 -X "$method" -w '\n%{http_code}')
+    [[ -z $body ]] || options+=(-H 'Content-Type: application/json' --data-binary @-)
+    if ! output=$(curl "${options[@]}" \
+        --config <(printf 'header = "Authorization: Bearer %s"\n' "$PANEL_API_KEY") \
+        "${PANEL_URL}${path}" <<< "$body" 2>&1); then
+        PANEL_STATUS="000"
+        PANEL_RESPONSE=${output%$'\n'000}
+        PANEL_RESPONSE=${PANEL_RESPONSE//$'\n'/ }
+        return 1
+    fi
+    PANEL_STATUS=${output##*$'\n'}
+    PANEL_RESPONSE=${output%$'\n'*}
+    [[ $PANEL_STATUS == 2?? ]]
+}
+
+# A Calagopus Panel answers 401 to a wrong key.
+panel_answers() {
+    local PANEL_API_KEY="none"
+    panel_api GET /api/admin/locations || true
+    [[ $PANEL_STATUS == "401" ]]
+}
+
+# Explain why the last panel_api request failed.
+panel_problem() {
+    case "$PANEL_STATUS" in
+        000) printf 'could not connect to %s (%s)' "$PANEL_URL" "$PANEL_RESPONSE" ;;
+        30?) printf '%s redirects to another address; use the address shown in your browser' "$PANEL_URL" ;;
+        401) printf 'the Panel rejected the API key' ;;
+        403) printf 'the Panel refused the request; check the permissions of the API key (%s)' "${PANEL_RESPONSE:0:200}" ;;
+        2??|404) printf 'no Calagopus Panel found at %s, or it needs an update' "$PANEL_URL" ;;
+        *) printf 'the Panel answered with HTTP %s: %s' "$PANEL_STATUS" "${PANEL_RESPONSE:0:300}" ;;
+    esac
+}
+
+# Ask for the API key until the Panel accepts it.
+ask_panel_api_key() {
+    local from_prompt=false
+    if [[ $PANEL_URL == http://* ]]; then
+        warn "$PANEL_URL does not use HTTPS, so the API key is sent unencrypted"
+    fi
+    while true; do
+        if [[ -z $PANEL_API_KEY ]]; then
+            if ! $from_prompt; then
+                info "Create an API key in the Panel under Account > API Keys, with these admin permissions:"
+                printf '    locations.read, locations.create, nodes.read, nodes.create, nodes.update, nodes.reset-token\n'
+            fi
+            from_prompt=true
+            read_password_masked "Panel API key${PREVIOUS[panel_api_key]:+ (press Enter to keep the current one)}: " PANEL_API_KEY
+            PANEL_API_KEY=$(clean_input "$PANEL_API_KEY")
+            PANEL_API_KEY=${PANEL_API_KEY:-${PREVIOUS[panel_api_key]:-}}
+        fi
+        if [[ ! $PANEL_API_KEY =~ ^[A-Za-z0-9._-]+$ ]]; then
+            $from_prompt || die "CALAGOPUS_PANEL_API_KEY is not a valid API key"
+            warn "That is not a valid API key."
+        elif panel_api GET '/api/admin/locations?per_page=1' && panel_api GET '/api/admin/nodes?per_page=1'; then
+            return 0
+        else
+            $from_prompt || die "cannot pair with the Panel: $(panel_problem)"
+            warn "Cannot use this key: $(panel_problem)"
+        fi
+        PANEL_API_KEY=""
+        unset 'PREVIOUS[panel_api_key]'
+    done
+}
+
+wings_pairing_code() {
+    compose logs --no-color --tail 100 wings 2>/dev/null \
+        | sed -n 's/.*pairing code: //p' | tail -n 1 | tr -d '[:space:]' || true
+}
+
+wings_node_url() {
+    if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
+        printf 'https://%s' "$DOMAIN"
+    else
+        printf 'http://%s:8080' "$PUBLIC_IP"
+    fi
+}
+
+# List the Panel's locations, sorted by name.
+list_locations() {
+    local page=1 total locations="[]"
+    while true; do
+        panel_api GET "/api/admin/locations?per_page=100&page=$page" \
+            || { warn "Could not list locations: $(panel_problem)"; return 1; }
+        locations=$(jq -c --argjson earlier "$locations" \
+            '$earlier + [.locations.data[] | {uuid, name}]' <<< "$PANEL_RESPONSE") || return 1
+        total=$(jq '.locations.total' <<< "$PANEL_RESPONSE") || return 1
+        ((page * 100 < total)) || break
+        page=$((page + 1))
+    done
+    jq -c 'sort_by(.name | ascii_downcase)' <<< "$locations"
+}
+
+# Ask for a location, or use the only one in an unattended run.
+select_location() {
+    local locations count answer default=1
+    [[ -z $NODE_LOCATION ]] || return 0
+    locations=$(list_locations) || return 1
+    count=$(jq 'length' <<< "$locations") || return 1
+    if ! has_terminal || { ! $ASKED_INTERACTIVELY && ((count <= 1)); }; then
+        if ((count > 1)); then
+            warn "The Panel has more than one location; choose one with --location: $(jq -r 'map(.name) | join(", ")' <<< "$locations")"
+            return 1
+        fi
+        NODE_LOCATION=$(jq -r '.[0].name // "Default"' <<< "$locations")
+        return 0
+    fi
+
+    if [[ -n ${PREVIOUS[node_location]:-} ]]; then
+        # A new location is not in the list yet, so this becomes "Create".
+        default=$(jq --arg name "${PREVIOUS[node_location]}" '(map(.name) | index($name)) // length | . + 1' <<< "$locations")
+    fi
+    printf 'Choose a location for this node:\n'
+    jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)"' <<< "$locations"
+    printf '  %s) Create a new location\n' "$((count + 1))"
+    while true; do
+        read_terminal -r -p "Selection [$default]: " answer
+        answer=$(clean_input "$answer")
+        answer=${answer%[.)]}
+        answer=${answer:-$default}
+        [[ $answer =~ ^[0-9]{1,5}$ ]] && ((10#$answer >= 1 && 10#$answer <= count + 1)) && break
+        warn "Choose a number from 1 to $((count + 1))."
+    done
+    if ((10#$answer <= count)); then
+        NODE_LOCATION=$(jq -r --argjson index "$((10#$answer - 1))" '.[$index].name' <<< "$locations")
+        return 0
+    fi
+    while true; do
+        read_terminal -r -p "Name of the new location (for example Frankfurt)${PREVIOUS[node_location]:+ [${PREVIOUS[node_location]}]}: " NODE_LOCATION
+        NODE_LOCATION=$(clean_input "$NODE_LOCATION")
+        NODE_LOCATION=${NODE_LOCATION:-${PREVIOUS[node_location]:-}}
+        valid_panel_name "$NODE_LOCATION" && break
+        warn "The name must contain 3-255 characters."
+    done
+}
+
+default_node_name() {
+    local name
+    name=$(hostname)
+    [[ $WINGS_ACCESS_MODE != "caddy" ]] || name=$DOMAIN
+    valid_panel_name "$name" || name="Wings $name"
+    printf '%s' "$name"
+}
+
+# Ask for the node's name and location before installing anything.
+prompt_node_details() {
+    local uuid default answer
+    uuid=$(find_node url "$(wings_node_url)") || return 1
+    if [[ -n $uuid ]]; then
+        info "The Panel already has a node with the address $(wings_node_url); it will be used again"
+        return 0
+    fi
+    default=${PREVIOUS[node_name]:-$(default_node_name)}
+    if [[ -z $NODE_NAME ]] && ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        NODE_NAME=$default
+    fi
+    while true; do
+        if [[ -z $NODE_NAME ]]; then
+            read_terminal -r -p "Node name in the Panel [$default]: " answer
+            NODE_NAME=$(clean_input "$answer")
+            NODE_NAME=${NODE_NAME:-$default}
+        fi
+        if ! valid_panel_name "$NODE_NAME"; then
+            warn "The name must contain 3-255 characters."
+        else
+            uuid=$(find_node name "$NODE_NAME") || return 1
+            [[ -n $uuid ]] || break
+            warn "The Panel already has another node named $NODE_NAME; choose a different one (--node-name)"
+        fi
+        $ASKED_INTERACTIVELY && has_terminal || return 1
+        NODE_NAME=""
+    done
+    select_location
+}
+
+# Get the location's UUID, creating the location if needed.
+location_uuid() {
+    local locations uuid
+    locations=$(list_locations) || return 1
+    # Prefer an exact match over different upper/lower case.
+    uuid=$(jq -r --arg name "$NODE_LOCATION" \
+        'first((.[] | select(.name == $name)), (.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))) | .uuid) // empty' \
+        <<< "$locations") || return 1
+    if [[ -z $uuid ]]; then
+        panel_api POST /api/admin/locations "$(jq -n --arg name "$NODE_LOCATION" '{name: $name}')" \
+            || { warn "Could not create the location: $(panel_problem)"; return 1; }
+        uuid=$(jq -r '.location.uuid // empty' <<< "$PANEL_RESPONSE") || return 1
+        info "Created the location $NODE_LOCATION in the Panel" >&2
+    fi
+    [[ -n $uuid ]] || { warn "The Panel did not return a location"; return 1; }
+    printf '%s\n' "$uuid"
+}
+
+# find_node url|name VALUE
+find_node() {
+    local field=$1 value=$2 page=1 total uuid
+    while true; do
+        panel_api GET "/api/admin/nodes?per_page=100&page=$page" || { warn "Could not list nodes: $(panel_problem)"; return 1; }
+        uuid=$(jq -r --arg field "$field" --arg value "$value" \
+            'first(.nodes.data[] | select((.[$field] | rtrimstr("/")) == $value) | .uuid) // empty' <<< "$PANEL_RESPONSE") || return 1
+        total=$(jq '.nodes.total' <<< "$PANEL_RESPONSE") || return 1
+        if [[ -n $uuid ]] || ((page * 100 >= total)); then
+            break
+        fi
+        page=$((page + 1))
+    done
+    printf '%s' "$uuid"
+}
+
+# Reuse the node from an earlier attempt.
+reuse_node() {
+    local uuid=$1 limits
+    info "Using the node that already has the address $(wings_node_url)"
+    [[ -n $MEMORY_PERCENT || -n $DISK_PERCENT ]] || return 0
+    # Change only the limits that were chosen.
+    limits=$(jq -n --arg memory "${MEMORY_PERCENT:+$(node_memory_mib)}" --arg disk "${DISK_PERCENT:+$(node_disk_mib)}" \
+        '{memory: $memory, disk: $disk} | map_values(select(. != "") | tonumber)') || return 1
+    panel_api PATCH "/api/admin/nodes/${uuid}" "$limits" \
+        || { warn "Could not set the node's limits: $(panel_problem)"; return 1; }
+}
+
+# Create this server's node in the Panel and print its UUID.
+create_node() {
+    local url=$1 uuid location memory disk node
+    location=$(location_uuid) || return 1
+    memory=$(node_memory_mib)
+    disk=$(node_disk_mib)
+    node=$(jq -n --arg location "$location" --arg name "$NODE_NAME" --arg url "$url" \
+        --argjson memory "$memory" --argjson disk "$disk" \
+        '{location_uuid: $location, name: $name, url: $url, sftp_port: 2022, memory: $memory, disk: $disk,
+          deployment_enabled: true, maintenance_enabled: false}') || return 1
+    if ! panel_api POST /api/admin/nodes "$node"; then
+        if [[ $PANEL_STATUS == "409" ]]; then
+            warn "The Panel already has another node named $NODE_NAME; choose a different name with --node-name"
+        else
+            warn "Could not create the node: $(panel_problem)"
+        fi
+        return 1
+    fi
+    uuid=$(jq -r '.node.uuid // empty' <<< "$PANEL_RESPONSE") || return 1
+    [[ -n $uuid ]] || { warn "The Panel did not return the new node"; return 1; }
+    info "Created the node $NODE_NAME in the Panel ($memory MiB memory, $disk MiB disk)" >&2
+    printf '%s\n' "$uuid"
+}
+
+# Pair Wings with the Panel. Returns 1 if it fails.
+pair_node() {
+    local url code uuid attempt
+    install_pairing_tools || return 1
+    for ((attempt = 1; attempt <= 15; attempt++)); do
+        wings_awaits_pairing && break
+        if [[ -s "${INSTALL_DIR}/config/config.yml" ]]; then
+            success "Wings is already paired with a Panel"
+            return 0
+        fi
+        sleep 2
+    done
+    code=$(wings_pairing_code)
+    [[ -n $code ]] || { warn "Could not find the pairing code in the Wings logs"; return 1; }
+
+    url=$(wings_node_url)
+    NODE_NAME=${NODE_NAME:-$(default_node_name)}
+    info "Pairing Wings with the Panel at $PANEL_URL"
+    uuid=$(find_node url "$url") || return 1
+    if [[ -n $uuid ]]; then
+        reuse_node "$uuid" || return 1
+    else
+        select_location || return 1
+        uuid=$(create_node "$url") || return 1
+    fi
+    if [[ $WINGS_ACCESS_MODE == "proxy" ]]; then
+        # Browsers reach this node through the Panel.
+        panel_api PATCH "/api/admin/nodes/${uuid}" \
+            "$(jq -n --arg url "${PANEL_URL}/wings-proxy/${uuid}/" '{public_url: $url}')" \
+            || { warn "Could not set the node's public URL: $(panel_problem)"; return 1; }
+    fi
+    panel_api POST "/api/admin/nodes/${uuid}/pair" "$(jq -n --arg code "$code" '{pairing_code: $code}')" || {
+        warn "Pairing failed: $(panel_problem)"
+        [[ $PANEL_STATUS == 40[13] ]] || warn "The Panel must be able to reach this node at $url"
+        return 1
+    }
+    for ((attempt = 1; attempt <= 15; attempt++)); do
+        if [[ -s "${INSTALL_DIR}/config/config.yml" ]] && ! wings_awaits_pairing && wings_responds 1; then
+            success "Wings is paired with the Panel"
+            return 0
+        fi
+        sleep 2
+    done
+    warn "The Panel accepted the pairing, but Wings did not start; see: cd $INSTALL_DIR && docker compose logs --tail 100 wings"
+    return 1
+}
+
+# The Panel needs the node's certificate to work first.
+wait_for_node_https() {
+    local attempt
+    [[ -n $PANEL_URL && $WINGS_ACCESS_MODE == "caddy" ]] || return 0
+    info "Waiting for HTTPS on $DOMAIN before pairing"
+    for ((attempt = 1; attempt <= 12; attempt++)); do
+        curl -s -o /dev/null --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" && return 0
+        sleep 5
+    done
+}
+
+# Wings stays installed even if pairing fails.
+pair_after_install() {
+    [[ -n $PANEL_URL ]] || return 0
+    if wings_is_paired; then
+        success "Wings is already paired with $(wings_panel_address)"
+        return 0
+    fi
+    if [[ -z $PANEL_API_KEY ]]; then
+        # The key is not saved, so --finish has to ask for it again.
+        if ! has_terminal; then
+            warn "CALAGOPUS_PANEL_API_KEY is not set, so Wings was not paired; run the installer with --pair"
+            return 0
+        fi
+        if ! panel_answers; then
+            warn "Wings was not paired: $(panel_problem). Run the installer with --pair and the right --panel-url"
+            return 0
+        fi
+        ask_panel_api_key
+    fi
+    pair_node || warn "Wings is installed but not paired. Fix the problem above, then run the installer with --pair"
 }
 
 # ------------------------------------------------------------------------------
@@ -1788,11 +2385,11 @@ wings_config_file() {
     fi
 }
 
-# Make the image names in compose.yml refer to the previous versions again.
+# Go back to the previous images.
 restore_images() {
     local service
     for service in "${!UPDATE_IMAGES[@]}"; do
-        # Skip images set to one exact version (name@sha256:...); they never change and cannot be tagged.
+        # Images pinned with @sha256 cannot be tagged.
         [[ ${UPDATE_IMAGES[$service]} != *@* ]] || continue
         docker tag "${ROLLBACK_IMAGE}:${service}" "${UPDATE_IMAGES[$service]}" || return 1
     done
@@ -1805,8 +2402,7 @@ forget_rollback_images() {
     done
 }
 
-# Bash ignores "set -e" in functions called from an "if", as the ones below are, so each step
-# must handle its own failure with "&&" or "|| return 1".
+# "set -e" does not work in functions called from "if", so use "&&" or "|| return 1" below.
 backup_before_update() {
     local config partial="${UPDATE_BACKUP}.partial"
     config=$(wings_config_file)
@@ -1817,17 +2413,17 @@ backup_before_update() {
         cp -p "$config" "${partial}/wings-config.yml" || return 1
     fi
     if [[ $DEPLOYMENT_MODE != "wings" ]]; then
-        # A newer cache version may save this file in a format that the old version cannot read.
+        # The old cache version may not be able to read a newer file.
         if [[ -f "${INSTALL_DIR}/cache/dump.rdb" ]]; then
             cp -p "${INSTALL_DIR}/cache/dump.rdb" "$partial/" || return 1
         fi
         compose exec -T db pg_dump -U panel panel </dev/null | gzip > "${partial}/database.sql.gz" || return 1
     fi
-    # Rename the folder only when the backup is complete, so an incomplete one is never restored.
+    # Rename only when complete, so half a backup is never restored.
     mv "$partial" "$UPDATE_BACKUP"
 }
 
-# Restore into a separate database, then swap the two. If restoring fails, the current one is untouched.
+# Restore into a separate database first, then swap the two.
 restore_database() {
     local attempt
     compose up -d --pull never db || return 1
@@ -1879,7 +2475,7 @@ updated_service_works() {
 
 rollback_update() {
     local backup_note="your data was not changed"
-    # The rollback must always run to the end, so ignore Ctrl+C, a closed terminal and failed commands.
+    # Always finish the rollback, even after Ctrl+C.
     trap '' INT TERM HUP PIPE
     trap - ERR
     set +e
@@ -1901,7 +2497,7 @@ rollback_update() {
 }
 
 update_installation() {
-    local service="web" name container_id old_version new_version changed=false
+    local service="web" name container_id old_version new_version changed=false service_changed=false
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
         service="wings"
     fi
@@ -1917,7 +2513,7 @@ update_installation() {
     old_version=$(installed_version)
     info "Installed version: $old_version"
 
-    # Give the running images an extra name, so Docker keeps them for a rollback.
+    # Tag the running images so Docker keeps them for a rollback.
     for name in $(compose config --services); do
         container_id=$(compose ps -q "$name")
         [[ -n $container_id ]] || die "the $name container is not running; start it before updating with: cd $INSTALL_DIR && docker compose up -d"
@@ -1937,6 +2533,7 @@ update_installation() {
         if [[ $(docker image inspect -f '{{.Id}}' "${UPDATE_IMAGES[$name]}") \
             != $(docker image inspect -f '{{.Id}}' "${ROLLBACK_IMAGE}:${name}") ]]; then
             changed=true
+            [[ $name != "$service" ]] || service_changed=true
         fi
     done
     if ! $changed; then
@@ -1945,6 +2542,7 @@ update_installation() {
         return 0
     fi
 
+    install -d -m 700 "${INSTALL_DIR}/backups"
     UPDATE_BACKUP="${INSTALL_DIR}/backups/update-$(date -u +%Y%m%dT%H%M%SZ)"
     trap 'rollback_update "the update was interrupted"' INT TERM HUP
     info "Stopping ${service} and backing up to $UPDATE_BACKUP"
@@ -1962,7 +2560,7 @@ update_installation() {
 
     new_version=$(installed_version)
     success "Updated from $old_version to $new_version; backup kept in $UPDATE_BACKUP"
-    if [[ $IMAGE_VARIANT == "heavy" && $new_version == "$old_version" ]]; then
+    if $service_changed && [[ $IMAGE_VARIANT == "heavy" && $new_version == "$old_version" ]]; then
         info "The Panel still shows the old version because the Heavy image must rebuild itself first; follow the progress under Admin > Extensions in the Panel"
     fi
 }
@@ -1999,15 +2597,18 @@ EOF
 }
 
 print_wings_summary() {
-    local pairing_code node_address access_note
-    pairing_code=$(cd "$INSTALL_DIR" && docker compose logs --no-color --tail 100 wings 2>/dev/null \
-        | sed -n 's/.*pairing code: //p' | tail -n 1 || true)
-    pairing_code=${pairing_code:-"not available yet; check the Wings logs"}
+    local pairing_label="Pairing code:" pairing_value node_address access_note
+    if [[ -s "${INSTALL_DIR}/config/config.yml" ]]; then
+        pairing_label="Paired with: "
+        pairing_value=$(wings_panel_address)
+    else
+        pairing_value=$(wings_pairing_code)
+        pairing_value=${pairing_value:-"not available yet; check the Wings logs"}
+    fi
+    node_address=$(wings_node_url)
     if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
-        node_address="https://${DOMAIN}"
         access_note="Direct HTTPS through Caddy"
     else
-        node_address="http://${PUBLIC_IP}:8080"
         access_note="Panel Wings Proxy Mode (enable APP_ENABLE_WINGS_PROXY on the Panel)"
     fi
 
@@ -2018,7 +2619,7 @@ ${GREEN}${BOLD}Calagopus - Standalone Wings, has finished installing.${RESET}
 
 ${GREEN}Panel node URL:${RESET}  ${node_address}
 ${GREEN}Public access:${RESET}   ${access_note}
-${GREEN}Pairing code:${RESET}    ${pairing_code}
+${GREEN}${pairing_label}${RESET}    ${pairing_value}
 ${GREEN}Install dir:${RESET}     ${INSTALL_DIR}
 
 ${GREEN}Useful commands:${RESET}
@@ -2032,6 +2633,17 @@ EOF
 # ------------------------------------------------------------------------------
 # Heavy image conversion
 # ------------------------------------------------------------------------------
+
+save_heavy_variant() {
+    if [[ -f "${INSTALL_DIR}/.installer.conf" ]]; then
+        if grep -q '^IMAGE_VARIANT=' "${INSTALL_DIR}/.installer.conf"; then
+            sed -i 's/^IMAGE_VARIANT=.*/IMAGE_VARIANT=heavy/' "${INSTALL_DIR}/.installer.conf"
+        else
+            printf 'IMAGE_VARIANT=heavy\n' >> "${INSTALL_DIR}/.installer.conf"
+        fi
+        chmod 600 "${INSTALL_DIR}/.installer.conf"
+    fi
+}
 
 switch_to_heavy() {
     DEPLOYMENT_MODE="panel"
@@ -2048,6 +2660,11 @@ switch_to_heavy() {
     current_tag=${image##*:}
     case "$current_tag" in
         heavy|heavy-aio|nightly-heavy|nightly-heavy-aio|heavy-pre)
+            # An interrupted switch may have left the Panel stopped.
+            if ! (cd "$INSTALL_DIR" && docker compose up -d) || ! panel_responds 90; then
+                die "the heavy image did not start; see: cd $INSTALL_DIR && docker compose logs --tail 100 web"
+            fi
+            save_heavy_variant
             success "Panel already uses the heavy image ($current_tag)"
             return ;;
         latest) heavy_tag="heavy" ;;
@@ -2096,14 +2713,7 @@ switch_to_heavy() {
         die "heavy-image conversion failed and was rolled back"
     fi
 
-    if [[ -f "${INSTALL_DIR}/.installer.conf" ]]; then
-        if grep -q '^IMAGE_VARIANT=' "${INSTALL_DIR}/.installer.conf"; then
-            sed -i 's/^IMAGE_VARIANT=.*/IMAGE_VARIANT=heavy/' "${INSTALL_DIR}/.installer.conf"
-        else
-            printf 'IMAGE_VARIANT=heavy\n' >> "${INSTALL_DIR}/.installer.conf"
-        fi
-        chmod 600 "${INSTALL_DIR}/.installer.conf"
-    fi
+    save_heavy_variant
     success "Switched $current_tag to $heavy_tag; backup saved at $backup"
     (cd "$INSTALL_DIR" && docker compose ps)
 }
@@ -2117,6 +2727,24 @@ main() {
     [[ $EUID -eq 0 ]] || die "run this installer as root (for example: sudo bash install.sh)"
     print_banner
 
+    if $PAIR_ONLY; then
+        if $UPDATE || $CHECK_ONLY || $FINISH_ONLY || $SWITCH_TO_HEAVY; then
+            die "--pair cannot be combined with --update, --check, --finish or --switch-to-heavy"
+        fi
+        [[ -z $DEPLOYMENT_MODE || $DEPLOYMENT_MODE == "wings" ]] \
+            || die "--pair applies only to standalone Wings; All-in-One is already paired"
+        DEPLOYMENT_MODE="wings"
+        load_installation
+        if wings_is_paired; then
+            success "Wings is already paired with $(wings_panel_address)"
+            return
+        fi
+        prompt_pairing_inputs
+        pair_node || exit 1
+        run_checks 3 || exit 1
+        return
+    fi
+
     if $UPDATE || $CHECK_ONLY; then
         if $FINISH_ONLY || $SWITCH_TO_HEAVY || { $UPDATE && $CHECK_ONLY; }; then
             die "use only one of --update, --check, --finish and --switch-to-heavy"
@@ -2125,9 +2753,9 @@ main() {
         if $UPDATE; then
             check_host
             update_installation
-            run_checks 12 || die "the update was installed, but some checks failed; see the warnings above"
+            run_checks 12 || die "the update finished, but some checks failed; see the warnings above"
         else
-            # Retry for a few seconds, in case a container has only just restarted.
+            # Retry in case a container has just restarted.
             run_checks 3 || exit 1
         fi
         return
@@ -2171,6 +2799,8 @@ main() {
             fi
             wait_for_wings
             publish_wings
+            wait_for_node_https
+            pair_after_install
             run_post_install_checks
             print_wings_summary
             return
@@ -2200,9 +2830,15 @@ main() {
         check_host
         [[ ! -e $CONFIG_FILE ]] || die "an installation is already staged; use --finish instead"
         prompt_inputs
-        [[ $DEPLOYMENT_MODE == "wings" ]] || prompt_admin_inputs
+        if [[ $DEPLOYMENT_MODE == "wings" ]]; then
+            prompt_pairing_inputs
+        else
+            prompt_admin_inputs
+            [[ $DEPLOYMENT_MODE != "aio" ]] || prompt_node_limits
+        fi
         check_install_target
         check_ports_free
+        check_domain_free
         confirm_install && break
         start_editing
     done
@@ -2213,6 +2849,8 @@ main() {
         prepare_wings_stack
         wait_for_wings
         publish_wings
+        wait_for_node_https
+        pair_after_install
         run_post_install_checks
         print_wings_summary
         return
