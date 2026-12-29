@@ -1033,8 +1033,8 @@ check_host() {
         docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
         [[ -n $docker_root && -d $docker_root ]] && docker_storage_path=$docker_root
     fi
-    install_disk_mb=$(df -Pm -- "$install_storage_path" | awk 'NR == 2 {print $4}' || true)
-    docker_disk_mb=$(df -Pm -- "$docker_storage_path" | awk 'NR == 2 {print $4}' || true)
+    install_disk_mb=$(df -Pk -- "$install_storage_path" | awk 'NR == 2 {print int($4 / 1024)}' || true)
+    docker_disk_mb=$(df -Pk -- "$docker_storage_path" | awk 'NR == 2 {print int($4 / 1024)}' || true)
     [[ $install_disk_mb =~ ^[0-9]+$ && $docker_disk_mb =~ ^[0-9]+$ ]] \
         || die "could not determine available disk space"
     disk_mb=$install_disk_mb
@@ -1196,6 +1196,24 @@ start_editing() {
     info "Change any answer, or press Enter to keep the current one shown in [brackets]"
 }
 
+# Run apt-get, waiting if the system's own updates are using it.
+apt_get() {
+    local errors attempt=0
+    errors=$(mktemp)
+    until DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 "$@" 2>"$errors"; do
+        if ((attempt >= 120)) || ! grep -q '^E: Could not get lock' "$errors"; then
+            cat "$errors" >&2
+            rm -f "$errors"
+            return 1
+        fi
+        ((attempt > 0)) || info "Waiting for the system's own updates to finish" >&2
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+    cat "$errors" >&2
+    rm -f "$errors"
+}
+
 # Make sure the clock is synchronized.
 clock_is_synchronized() {
     [[ $(timedatectl show --property=NTPSynchronized --value 2>/dev/null || true) == "yes" ]]
@@ -1248,8 +1266,8 @@ install_docker() {
             printf 'Signed-By: /etc/apt/keyrings/docker.asc\n'
         } > /etc/apt/sources.list.d/docker.sources
         chmod 644 /etc/apt/sources.list.d/docker.sources
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        apt_get update
+        apt_get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
     else
         warn "Docker's repository has no packages for ${PRETTY_NAME:-this system} yet; installing Docker from the system's own packages instead"
         install_distro_docker
@@ -1269,7 +1287,7 @@ install_distro_docker() {
             break
         fi
     done
-    DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io ${compose_package:+"$compose_package"}
+    apt_get install -y docker.io ${compose_package:+"$compose_package"}
 }
 
 install_prerequisites() {
@@ -1283,8 +1301,8 @@ install_prerequisites() {
 
     ensure_system_clock
     info "Installing required host tools"
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "${host_tools[@]}"
+    apt_get update
+    apt_get install -y "${host_tools[@]}"
     install_docker
 }
 
@@ -1501,8 +1519,8 @@ bootstrap_admin() {
     prompt_admin_inputs
     command -v jq >/dev/null || {
         info "Installing jq for secure administrator bootstrap"
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y jq
+        apt_get update
+        apt_get install -y jq
     }
 
     status=$(admin_database_status)
@@ -1723,7 +1741,7 @@ install_caddy() {
     info "Installing and configuring Caddy"
     : > "${INSTALL_DIR}/.installer-caddy-owned"
     chmod 600 "${INSTALL_DIR}/.installer-caddy-owned"
-    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y caddy; then
+    if ! apt_get install -y caddy; then
         info "Caddy is not in this system's repositories; adding Caddy's official APT repository"
         install -m 0755 -d /etc/apt/keyrings
         curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o /etc/apt/keyrings/caddy.asc
@@ -1736,13 +1754,14 @@ install_caddy() {
             printf 'Signed-By: /etc/apt/keyrings/caddy.asc\n'
         } > /etc/apt/sources.list.d/caddy-stable.sources
         chmod 644 /etc/apt/sources.list.d/caddy-stable.sources
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+        apt_get update
+        apt_get install -y caddy
     fi
     {
         printf '# Managed by the Calagopus installer\n'
-        # An ACME email lets Caddy fall back to ZeroSSL if Let's Encrypt fails.
-        if [[ $email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
+        # An ACME email lets Caddy fall back to ZeroSSL if Let's Encrypt fails. Both refuse made-up addresses.
+        if [[ $email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ \
+            && ! $email =~ (@example\.(com|net|org)|\.(local|lan|test|internal))$ ]]; then
             printf '{\n    email %s\n}\n\n' "$email"
         fi
         [[ -z $other_sites ]] || printf '%s\n\n' "$other_sites"
@@ -2025,8 +2044,8 @@ PANEL_RESPONSE=""
 install_pairing_tools() {
     command -v curl >/dev/null && command -v jq >/dev/null && return 0
     info "Installing curl and jq to talk to the Panel"
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl jq >/dev/null
+    apt_get update -qq
+    apt_get install -y -qq ca-certificates curl jq >/dev/null
 }
 
 # panel_api METHOD PATH [JSON]
@@ -2311,7 +2330,8 @@ pair_node() {
     fi
     panel_api POST "/api/admin/nodes/${uuid}/pair" "$(jq -n --arg code "$code" '{pairing_code: $code}')" || {
         warn "Pairing failed: $(panel_problem)"
-        [[ $PANEL_STATUS == 40[13] ]] || warn "The Panel must be able to reach this node at $url"
+        [[ $PANEL_STATUS == 40[13] || $PANEL_RESPONSE == *"could not reach the panel"* ]] \
+            || warn "The Panel must be able to reach this node at $url"
         return 1
     }
     for ((attempt = 1; attempt <= 15; attempt++)); do
