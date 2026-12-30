@@ -41,6 +41,7 @@ The installer asks which one you want. For Panel images, Wings access, and conve
 - [Safe resume](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
 - [Automatic pairing](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) of standalone Wings with the Panel
 - [Memory, disk, swap, and game ports](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) set up for you
+- [Egg collections and eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) added during installation
 - [Updates](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#update-an-existing-installation) with automatic backup and rollback
 - [Health checks](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#check-an-installation) for the Panel, Wings, HTTPS, and SFTP
 
@@ -54,6 +55,7 @@ For more advanced setups, see the [wiki](https://github.com/LapisDevelop/Calagop
 | [Unattended installation](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Unattended-installation) | Example commands without prompts |
 | [Pair Wings with the Panel](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) | Automatic pairing, and the API key it needs |
 | [Server resources](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) | Memory and disk limits, swap, and game server ports |
+| [Eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) | Egg collections, and installing eggs |
 | [Update and maintain](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) | Update, check, resume, or switch to Heavy |
 | [Planned improvements](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Planned-improvements) | What is done and what may come next |
 
@@ -79,7 +81,6 @@ A system is marked as tested (and working) only after a complete fresh-machine i
 | Ubuntu 22.04 LTS     | ✅ Tested       |
 | Debian 13 (Trixie)   | ✅ Tested       |
 | Debian 12 (Bookworm) | ✅ Tested       |
-| Debian 11 (Bullseye) | ⌚ To test      |
 
 ## Support
 

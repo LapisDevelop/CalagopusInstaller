@@ -177,6 +177,74 @@ becomes normalize_game_address 203.0.113.010 203.0.113.10
 accepts valid_game_address 203.0.113.10 play.example.com
 rejects valid_game_address '' localhost 256.1.1.1 'a b.example.com'
 
+# --- Eggs ---
+all_eggs=${EGG_COLLECTIONS// /,}
+for value in 1 '1)' games Game ' "Games" '; do becomes normalize_egg_repos "$value" games; done
+for value in '1,3' '1 3' '1; 3' 'Games, Generic' 'games,generic,games'; do becomes normalize_egg_repos "$value" games,generic; done
+for value in all ALL 'all,1' 1,2,3,4,5,6,7,8,9,10,11,12,13; do
+    [[ $(normalize_egg_repos "$value" | tr , '\n' | sort) == "$(tr , '\n' <<< "$all_eggs" | sort)" ]] && ok=true || ok=false
+    report $ok "normalize_egg_repos $value should give every collection"
+done
+for value in - no None; do becomes normalize_egg_repos "$value" none; done
+becomes normalize_egg_repos '' ''
+becomes normalize_egg_repos 13 pelican-storage
+for value in https://github.com/Owner/Eggs github.com/Owner/Eggs HTTPS://GitHub.com/Owner/Eggs.git http://www.github.com/Owner/Eggs/ \
+    https://github.com/Owner/Eggs/tree/main/games 'https://github.com/Owner/Eggs?tab=readme#top'; do
+    becomes normalize_egg_repos "$value" https://github.com/Owner/Eggs
+done
+becomes normalize_egg_repos '4, https://gitlab.com/a/b/eggs.git' pelican-minecraft,https://gitlab.com/a/b/eggs.git
+accepts valid_egg_repos none games generic games,pelican-voice "$all_eggs" https://github.com/a/b games,https://git.example.com:8443/a/b.git
+for value in '' 0 14 99 minecraft 'games,none' 'none,games' 'minecraft,all' 'none,all' 'all,none' '*' '?' 'games;id' '$(id)' \
+    https://github.com https://github.com/owner ssh://git@github.com/a/b git@github.com:a/b https://user:pass@github.com/a/b \
+    ftp://example.com/a 'https://example.com/a$b' 'https://example.com/*' https://localhost/a; do
+    rejects valid_egg_repos "$(normalize_egg_repos "$value")"
+done
+rejects valid_egg_repos games, ,games games,,generic $'games\ngeneric'
+becomes normalize_eggs ' Paper ,, Velocity ; ' Paper,Velocity
+becomes normalize_eggs '"Paper", "Velocity"' Paper,Velocity
+becomes normalize_eggs '"Paper, Valheim  BepINex"' 'Paper,Valheim BepINex'
+becomes normalize_eggs "Don't Starve Together" "Don't Starve Together"
+for value in all ALL ' "All" ' 'Paper, all' 'all,Paper'; do becomes normalize_eggs "$value" all; done
+for value in - no None; do becomes normalize_eggs "$value" none; done
+becomes normalize_eggs ' , ' ''
+accepts valid_eggs all none Paper nonebot 'Paper,Rust - DepotDownloader' 'Generic C#'
+rejects valid_eggs '' none,Paper Paper,None -,Paper $'Paper\nRust' "$(repeat a 2001)"
+
+# Egg names, read from a made-up repository instead of the internet.
+egg_test=$(mktemp -d)
+mkdir -p "$egg_test/eggs/.github" "$egg_test/eggs/a"
+printf '{\n    "name": "Paper",\n    "variables": [\n        {\n            "name": "Nested"\n        }\n    ]\n}' > "$egg_test/eggs/a/egg-paper.json"
+printf '{\n  "name": "Say \\"hi\\"  now"\n}\n' > "$egg_test/eggs/a/egg-two.json"
+printf "name: 'Don''t Starve'\nvariables:\n  - name: Nested\n" > "$egg_test/eggs/a/egg-three.yaml"
+printf 'name: Bug report\n' > "$egg_test/eggs/.github/bug.yml"
+tar -czf "$egg_test/eggs.tar.gz" -C "$egg_test" eggs
+curl() {
+    [[ ${*: -1} != *missing* ]] || return 22
+    while [[ $1 != "-o" ]]; do shift; done
+    cp "$egg_test/eggs.tar.gz" "$2"
+}
+sorted_egg_names() { egg_names "$1" | LC_ALL=C sort; }
+becomes sorted_egg_names https://github.com/a/b "Don't Starve"$'\nPaper\nSay "hi" now'
+rejects egg_names https://github.com/a/missing
+# known REPOS EGGS EXPECTED_STATUS EXPECTED_NAMES
+known() {
+    local ok=false status=0
+    EGG_REPOS=$1 EGGS=$2
+    find_known_eggs >/dev/null 2>&1 || status=1
+    [[ $status == "$3" && $KNOWN_EGGS == "$4" ]] && ok=true
+    report $ok "$(printf 'eggs %q in %q gave %q (status %s)' "$2" "$1" "$KNOWN_EGGS" "$status")"
+}
+known games "paper,don't starve" 0 "paper,don't starve"
+known games 'Paper,Rust' 1 Paper
+known games Pap 1 ''
+known games '.*' 1 ''
+known games,https://github.com/a/missing Rust 0 ''
+[[ $(warn_unknown_egg pap $'Paper\nOther' 2>&1) == *'similar ones: Paper' ]] && ok=true || ok=false
+report $ok 'similar egg names should be suggested'
+unset -f curl
+rm -rf "$egg_test"
+EGG_REPOS="" EGGS=""
+
 # --- Options ---
 option_sets DOMAIN panel.example.com --domain https://Panel.example.com/
 option_sets PANEL_URL https://panel.example.com --panel-url panel.example.com/admin
@@ -188,9 +256,12 @@ option_sets DISK_PERCENT 70 --disk-percent ' 70 '
 option_sets GAME_PORTS 25565-25600,30000 --game-ports '25565 - 25600, 30000'
 option_sets GAME_ADDRESS play.example.com --game-address Play.Example.com
 option_sets SWAP_SIZE 2 --swap-size 2GB
+option_sets EGG_REPOS games,generic --egg-repos 'Games, generic'
+option_sets EGGS Paper,Velocity --eggs 'Paper, Velocity'
 option_sets ADMIN_EMAIL admin@example.com --admin-email mailto:admin@Example.com
 for option in --domain --mode --public-ip --admin-username --admin-email --admin-first-name --admin-last-name \
-    --panel-url --node-name --location --memory-percent --disk-percent --game-ports --game-address --swap-size; do
+    --panel-url --node-name --location --memory-percent --disk-percent --game-ports --game-address --swap-size \
+    --egg-repos --eggs; do
     option_error "$option requires" "$option"
 done
 option_error 'unknown option' --nope
@@ -206,6 +277,8 @@ option_error 'from 1024 to 65535' --game-ports 80
 option_error 'without 2019, 2022, 8000 and 8080' --game-ports 8000-8100
 option_error 'invalid game address' --game-address localhost
 option_error 'from 0 to 64' --swap-size 65
+option_error 'must be all, none' --egg-repos minecraft
+option_error 'separated by commas' --eggs ','
 option_error '3-255 characters' --node-name ab
 option_error '3-255 characters' --location ''
 

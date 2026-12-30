@@ -22,8 +22,8 @@ readonly PANEL_COMPOSE_BASE_URL="https://raw.githubusercontent.com/calagopus/pan
 readonly WINGS_COMPOSE_URL="https://raw.githubusercontent.com/calagopus/wings/refs/heads/main/compose.local.yml"
 
 # Keep in sync with compatibility table in README.md (ID:VERSION_ID from /etc/os-release).
-readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04 debian:13 debian:12"
-readonly UNTESTED_SYSTEMS="debian:11"
+readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04 ubuntu:24.04 ubuntu:22.04 debian:13 debian:12"
+readonly UNTESTED_SYSTEMS=""
 
 DOCKER_REPO_OS=""
 DOCKER_REPO_SUITE=""
@@ -64,6 +64,9 @@ DISK_PERCENT=""
 # Ports for game servers ("none" to skip) and the address players see.
 GAME_PORTS=""
 GAME_ADDRESS=""
+# Egg collections to add to the Panel ("none" to skip) and eggs to install from them.
+EGG_REPOS=""
+EGGS=""
 # Swap in GiB: 0 for none, empty to change nothing.
 SWAP_SIZE=""
 ASKED_INTERACTIVELY=false
@@ -232,6 +235,9 @@ Options:
   --disk-percent N        Disk for game servers, in % of the total (default: 90)
   --game-ports PORTS      Ports to create for game servers, e.g., 25565-25600,30000
   --game-address ADDRESS  IP or domain shown to players (default: the server's IPv4)
+  --egg-repos LIST        Egg collections to add, e.g., games,pelican-minecraft, or all;
+                          also takes the https address of any Git repository with eggs
+  --eggs NAMES            Eggs to install, e.g., "Paper, Velocity", or all
   --swap-size N           Set the server's swap to N GiB; 0 turns it off
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
@@ -328,6 +334,16 @@ parse_options() {
                 (($# >= 2)) || die "--game-address requires an IP or domain"
                 GAME_ADDRESS=$(normalize_game_address "$2")
                 valid_game_address "$GAME_ADDRESS" || die "invalid game address: $2"
+                shift 2 ;;
+            --egg-repos)
+                (($# >= 2)) || die "--egg-repos requires a collection"
+                EGG_REPOS=$(normalize_egg_repos "$2")
+                valid_egg_repos "$EGG_REPOS" || die "--egg-repos must be $EGG_REPOS_RULE"
+                shift 2 ;;
+            --eggs)
+                (($# >= 2)) || die "--eggs requires egg names"
+                EGGS=$(normalize_eggs "$2")
+                valid_eggs "$EGGS" || die "--eggs must be egg names separated by commas, all or none"
                 shift 2 ;;
             --swap-size)
                 (($# >= 2)) || die "--swap-size requires a number"
@@ -448,6 +464,70 @@ normalize_game_address() {
     normalize_ipv4 "$1"
 }
 
+# "1, 3" becomes "games,generic", and "-" becomes "none".
+normalize_egg_repos() {
+    local value item result=""
+    local -a items=()
+    value=$(clean_input "$1")
+    read -r -a items <<< "${value//[,;]/ }" || true
+    for item in ${items[@]+"${items[@]}"}; do
+        case "${item,,}" in
+            *://*|*.*/*) item=$(normalize_egg_url "$item") ;;
+            all) item=${EGG_COLLECTIONS// /,} ;;
+            -|no|none) item="none" ;;
+            game) item="games" ;;
+            app|apps|application) item="applications" ;;
+            *)
+                item=${item,,}
+                item=${item%[.)]}
+                if [[ $item =~ ^[1-9][0-9]?$ ]]; then
+                    item=$(cut -d ' ' -f "$item" <<< "$EGG_COLLECTIONS")
+                    item=${item:-unknown}
+                fi
+                ;;
+        esac
+        [[ ",$result," == *",$item,"* ]] || result+="${result:+,}$item"
+    done
+    # Drop repeated names when "all" was combined with others.
+    tr ',' '\n' <<< "$result" | awk '!seen[$0]++' | paste -sd, - | tr -d '\n'
+}
+
+# "github.com/owner/eggs/tree/main" becomes "https://github.com/owner/eggs".
+normalize_egg_url() {
+    local value=$1 host path
+    if [[ ${value,,} == http://* || ${value,,} == https://* ]]; then
+        host=${value#*://}
+    elif [[ $value == *://* ]]; then
+        printf '%s' "$value"
+        return 0
+    else
+        host=$value
+    fi
+    host=${host%%[?#]*}
+    path=${host#*/}
+    host=${host%%/*}
+    host=${host,,}
+    while [[ $path == */ ]]; do path=${path%/}; done
+    if [[ $host == "github.com" || $host == "www.github.com" ]]; then
+        host="github.com"
+        path=$(cut -d / -f 1-2 <<< "$path")
+        path=${path%.git}
+    fi
+    printf 'https://%s/%s' "$host" "$path"
+}
+
+# " Paper ,, Velocity " becomes "Paper,Velocity", and "-" becomes "none".
+normalize_eggs() {
+    local value
+    value=$(clean_input "${1//\"/}")
+    value=$(sed -E 's/[[:space:]]+/ /g; s/ ?[,;][ ,;]*/,/g; s/^,//; s/,$//' <<< "$value")
+    case "${value,,}" in
+        -|no|none) value="none" ;;
+        all|all,*|*,all|*,all,*) value="all" ;;
+    esac
+    printf '%s' "$value"
+}
+
 normalize_mode() {
     local value
     value=$(clean_input "$1")
@@ -533,6 +613,31 @@ valid_game_ports() {
 
 valid_game_address() {
     validate_ipv4 "$1" || valid_domain "$1"
+}
+
+# In the order of the numbers in the question.
+readonly EGG_COLLECTIONS="games applications generic pelican-minecraft pelican-games-steamcmd pelican-games-standalone pelican-voice pelican-chatbots pelican-database pelican-software pelican-generic pelican-monitoring pelican-storage"
+readonly EGG_REPOS_RULE="all, none, https addresses of Git repositories, or any of: ${EGG_COLLECTIONS// /, }"
+
+valid_egg_repos() {
+    local item
+    [[ $1 != "none" ]] || return 0
+    [[ -n $1 && $1 != *$'\n'* && $1 != ,* && $1 != *, && $1 != *,,* ]] || return 1
+    local -a items
+    IFS=, read -r -a items <<< "$1"
+    for item in "${items[@]}"; do
+        [[ " $EGG_COLLECTIONS " == *" $item "* ]] || valid_egg_url "$item" || return 1
+    done
+}
+
+valid_egg_url() {
+    [[ ${#1} -le 200 && $1 =~ ^https://[a-z0-9.-]+\.[a-z0-9-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)+$ ]] || return 1
+    [[ $1 != https://github.com/* || $1 == https://github.com/*/* ]]
+}
+
+valid_eggs() {
+    [[ -n $1 && $1 != *$'\n'* && ${#1} -le 2000 ]] || return 1
+    [[ $1 == "none" || ! ",${1,,}," =~ ,(-|no|none), ]]
 }
 
 valid_panel_name() {
@@ -641,6 +746,7 @@ EOF
         [[ -z $IMAGE_VARIANT || $IMAGE_VARIANT == "basic" ]] || die "Wings has no heavy image; --heavy applies only to Panel and AIO"
         [[ -z $ADMIN_USERNAME && -z $ADMIN_EMAIL && -z $ADMIN_FIRST_NAME && -z $ADMIN_LAST_NAME ]] \
             || die "administrator options apply only to Panel and AIO installations"
+        [[ -z $EGG_REPOS && -z $EGGS ]] || die "--egg-repos and --eggs apply only to Panel and AIO installations"
         [[ $ACCESS_MODE != "ip" ]] || die "--no-domain applies only to Panel and AIO; use --wings-proxy-mode when Wings has no domain"
 
         if [[ -n $DOMAIN ]]; then
@@ -1018,6 +1124,96 @@ prompt_game_ports() {
     done
 }
 
+# egg_names URL: print the names of the eggs in a Git repository.
+egg_names() {
+    local archive names
+    archive=$(mktemp)
+    curl -fsSL --connect-timeout 5 --max-time 30 -o "$archive" "$1/archive/HEAD.tar.gz" 2>/dev/null \
+        || { rm -f -- "$archive"; return 1; }
+    names=$(tar -xzOf "$archive" --wildcards --exclude='*/.github' '*.json' '*.yaml' '*.yml' 2>/dev/null \
+        | sed -nE 's/^( {2}| {4}|\t)?"name": *"(.*)",?[[:space:]]*$/\2/p; s/^\}?name: *//p' \
+        | sed -E "s/^'(.*)'[[:space:]]*\$/\\1/; s/^\"(.*)\"[[:space:]]*\$/\\1/; s/''/'/g; s/\\\\([\"\/\\\\])/\\1/g; s/[[:space:]]+/ /g; s/ \$//" || true)
+    rm -f -- "$archive"
+    [[ -n $names ]] && printf '%s\n' "$names"
+}
+
+# warn_unknown_egg NAME ALL_NAMES
+warn_unknown_egg() {
+    local similar
+    similar=$(grep -iF -- "$1" <<< "$2" | sort -fu | head -n 5 | paste -sd '|' - || true)
+    warn "There is no egg named \"$1\"${similar:+; similar ones: ${similar//|/, }}"
+}
+
+# Set KNOWN_EGGS to the names in EGGS that exist, and return 1 if some don't.
+find_known_eggs() {
+    local names="" more collection name nest about url wanted unknown=false
+    local -a wanted_eggs
+    KNOWN_EGGS=""
+    info "Checking the egg names"
+    for collection in ${EGG_REPOS//,/ }; do
+        describe_egg_repo "$collection"
+        # Names that can't be checked now are checked again when installing.
+        more=$(egg_names "${url%.git}") || return 0
+        names+="${more}"$'\n'
+    done
+    IFS=, read -r -a wanted_eggs <<< "$EGGS"
+    for wanted in "${wanted_eggs[@]}"; do
+        if grep -qixF -- "$wanted" <<< "$names"; then
+            KNOWN_EGGS+="${KNOWN_EGGS:+,}$wanted"
+        else
+            warn_unknown_egg "$wanted" "$names"
+            unknown=true
+        fi
+    done
+    ! $unknown
+}
+
+check_egg_options() {
+    [[ -z $EGGS || $EGGS == "none" || ( -n $EGG_REPOS && $EGG_REPOS != "none" ) ]] || die "--eggs also needs --egg-repos"
+}
+
+prompt_eggs() {
+    local default=${PREVIOUS[egg_repos]:-1}
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        check_egg_options
+        return 0
+    fi
+    if [[ -z $EGG_REPOS ]]; then
+        cat <<'EOF'
+Eggs tell the Panel how to install each game or app. Choose which collections to add:
+  Pterodactyl:  1) Games         2) Applications  3) Generic (Node.js, Python, Java...)
+  Pelican:      4) Minecraft     5) Steam games   6) Other games  7) Voice servers
+                8) Chat bots     9) Databases    10) Software    11) Generic
+               12) Monitoring   13) Storage
+You can also paste the address of another Git repository. Eggs run scripts, so only add ones you trust.
+EOF
+    fi
+    while [[ -z $EGG_REPOS ]]; do
+        read_terminal -r -p "Collections to add, e.g., 1,4 (or all, - for none) [$default]: " EGG_REPOS
+        EGG_REPOS=$(normalize_egg_repos "${EGG_REPOS:-$default}")
+        valid_egg_repos "$EGG_REPOS" && break
+        warn "Enter numbers from the list, https addresses, all, or - for none."
+        EGG_REPOS=""
+    done
+    if [[ $EGG_REPOS == "none" ]]; then
+        EGGS="none"
+        return 0
+    fi
+    default=${PREVIOUS[eggs]:--}
+    while [[ -z $EGGS ]]; do
+        read_terminal -r -p "Eggs to install now, e.g., Paper, Velocity (or all, - for none) [$default]: " EGGS
+        EGGS=$(normalize_eggs "${EGGS:-$default}")
+        if ! valid_eggs "$EGGS"; then
+            warn "Enter egg names separated by commas, all, or - for none."
+        elif [[ $EGGS == "all" || $EGGS == "none" ]] || find_known_eggs; then
+            break
+        else
+            default=${KNOWN_EGGS:--}
+        fi
+        EGGS=""
+    done
+}
+
 # The Panel's request for creating the game ports.
 game_ports_json() {
     jq -n --arg ports "$GAME_PORTS" --arg address "${GAME_ADDRESS:-$PUBLIC_IP}" \
@@ -1047,6 +1243,8 @@ write_config() {
             printf 'ADMIN_EMAIL=%q\n' "$ADMIN_EMAIL"
             printf 'ADMIN_FIRST_NAME=%q\n' "$ADMIN_FIRST_NAME"
             printf 'ADMIN_LAST_NAME=%q\n' "$ADMIN_LAST_NAME"
+            printf 'EGG_REPOS=%q\n' "$EGG_REPOS"
+            printf 'EGGS=%q\n' "$EGGS"
         elif [[ -n $PANEL_URL ]]; then
             printf 'PANEL_URL=%q\n' "$PANEL_URL"
             printf 'NODE_NAME=%q\n' "$NODE_NAME"
@@ -1070,6 +1268,7 @@ load_config() {
     local new_panel_url=$PANEL_URL new_node_name=$NODE_NAME new_node_location=$NODE_LOCATION
     local new_memory_percent=$MEMORY_PERCENT new_disk_percent=$DISK_PERCENT
     local new_game_ports=$GAME_PORTS new_game_address=$GAME_ADDRESS
+    local new_egg_repos=$EGG_REPOS new_eggs=$EGGS
     # Values are validated before this root-only file is written.
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
@@ -1080,12 +1279,17 @@ load_config() {
     DISK_PERCENT=${new_disk_percent:-$DISK_PERCENT}
     GAME_PORTS=${new_game_ports:-$GAME_PORTS}
     GAME_ADDRESS=${new_game_address:-$GAME_ADDRESS}
+    EGG_REPOS=${new_egg_repos:-$EGG_REPOS}
+    EGGS=${new_eggs:-$EGGS}
     DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-aio}
     IMAGE_VARIANT=${IMAGE_VARIANT:-basic}
     if [[ $DEPLOYMENT_MODE == "wings" && -z $WINGS_ACCESS_MODE ]]; then
         WINGS_ACCESS_MODE="proxy"
     fi
-    [[ $DEPLOYMENT_MODE == "wings" ]] || ADMIN_NAMES_COLLECTED=true
+    if [[ $DEPLOYMENT_MODE != "wings" ]]; then
+        ADMIN_NAMES_COLLECTED=true
+        check_egg_options
+    fi
     set_install_paths
     validate_inputs
 }
@@ -1369,6 +1573,9 @@ confirm_install() {
             limits+=$'\n'"  Game ports:   ${GAME_PORTS} on ${GAME_ADDRESS:-$PUBLIC_IP}"
         fi
     fi
+    if [[ -n $EGG_REPOS && $EGG_REPOS != "none" ]]; then
+        limits+=$'\n'"  Eggs:         ${EGG_REPOS//,/, } (install: ${EGGS:-none})"
+    fi
     case "$DEPLOYMENT_MODE" in
         aio) mode_name="All-in-One (Panel + Wings)" ;;
         panel) mode_name="Panel only" ;;
@@ -1427,6 +1634,9 @@ start_editing() {
     if [[ $GAME_ADDRESS == "$PUBLIC_IP" ]]; then unset 'PREVIOUS[game_address]'
     elif [[ -n $GAME_ADDRESS ]]; then PREVIOUS[game_address]=$GAME_ADDRESS; fi
     GAME_PORTS="" GAME_ADDRESS=""
+    if [[ -n $EGG_REPOS ]]; then PREVIOUS[egg_repos]=${EGG_REPOS/#none/-}; fi
+    if [[ $EGGS == "none" ]]; then PREVIOUS[eggs]="-"; elif [[ -n $EGGS ]]; then PREVIOUS[eggs]=$EGGS; fi
+    EGG_REPOS="" EGGS=""
     PREVIOUS[swap_size]=$SWAP_SIZE
     SWAP_SIZE=""
     # Answers that do not apply to the chosen mode are kept from earlier rounds.
@@ -1765,19 +1975,19 @@ admin_login_json() {
         | jq -Rs 'split("\u0000") as $value | {user: $value[0], password: $value[1], captcha: ""}'
 }
 
-# Set the memory, disk and ports for the All-in-One's game servers.
+# Set the limits, SFTP address and ports for the All-in-One's game servers.
 set_up_integrated_node() {
     local cookie_jar=$1 api="http://127.0.0.1:8000/api/admin/nodes" uuid memory disk
     memory=$(node_memory_mib)
     disk=$(node_disk_mib)
     uuid=$(curl -sS --max-time 15 -b "$cookie_jar" "$api" \
         | jq -r 'if .nodes.total == 1 then .nodes.data[0].uuid else empty end' || true)
-    if [[ -n $uuid ]] && printf '{"memory": %s, "disk": %s}' "$memory" "$disk" \
+    if [[ -n $uuid ]] && printf '{"memory": %s, "disk": %s, "sftp_host": "%s"}' "$memory" "$disk" "${GAME_ADDRESS:-$PUBLIC_IP}" \
         | curl -fsS --max-time 15 -o /dev/null -b "$cookie_jar" -X PATCH \
             -H 'Content-Type: application/json' --data-binary @- "${api}/${uuid}"; then
         success "Game servers can use $memory MiB memory and $disk MiB disk"
     else
-        warn "Could not set the memory and disk limits; set them in the Panel under Admin > Nodes"
+        warn "Could not set the memory, disk and SFTP address; set them in the Panel under Admin > Nodes"
     fi
     [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || return 0
     if [[ -n $uuid ]] && game_ports_json | curl -fsS --max-time 30 -o /dev/null -b "$cookie_jar" \
@@ -1786,6 +1996,147 @@ set_up_integrated_node() {
     else
         warn "Could not create the game ports; create them in the Panel under Admin > Nodes > Allocations"
     fi
+}
+
+# egg_api COOKIE_JAR METHOD PATH [JSON]
+egg_api() {
+    curl -fsS --max-time 180 -b "$1" -X "$2" -H 'Content-Type: application/json' \
+        --data-binary @- "http://127.0.0.1:8000/api/admin$3" <<< "${4:-}" 2>/dev/null
+}
+
+# Set name, nest, about and url. The Pterodactyl ones match the Panel's setup wizard.
+describe_egg_repo() {
+    case "$1" in
+        games) name="Pterodactyl Game Eggs" nest="Games" url="https://github.com/pterodactyl/game-eggs"
+            about="Eggs for games like Minecraft, Terraria, and a lot more." ;;
+        applications) name="Pterodactyl Application Eggs" nest="Applications" url="https://github.com/pterodactyl/application-eggs"
+            about="Eggs for applications like Grafana, Meilisearch, and various databases." ;;
+        generic) name="Pterodactyl Generic Eggs" nest="Generic" url="https://github.com/pterodactyl/generic-eggs"
+            about="Eggs for generic application runtimes like Node JS, Java, and Rust." ;;
+        pelican-*) nest=${1#pelican-}
+            url="https://github.com/pelican-eggs/${nest}"
+            nest="Pelican ${nest^}" name="${nest} Eggs" about="Official Pelican eggs." ;;
+        *) url=$1 name=${1#https://} nest=${1#https://*/} about="Added by the installer." ;;
+    esac
+}
+
+# Add a collection to the Panel and print its ID.
+add_egg_repo() {
+    local cookie_jar=$1 name nest about url nest_uuid uuid
+    describe_egg_repo "$2"
+
+    uuid=$(egg_api "$cookie_jar" GET "/egg-repositories?per_page=100" \
+        | jq -r --arg url "$url" 'first(.egg_repositories.data[] | select(.git_repository == $url) | .uuid) // empty') || return 1
+    if [[ -z $uuid ]]; then
+        nest_uuid=$(egg_api "$cookie_jar" GET "/nests?per_page=100" \
+            | jq -r --arg name "$nest" 'first(.nests.data[] | select(.name == $name) | .uuid) // empty') || return 1
+        if [[ -z $nest_uuid ]]; then
+            nest_uuid=$(egg_api "$cookie_jar" POST /nests \
+                "$(jq -n --arg author "$ADMIN_EMAIL" --arg name "$nest" '{author: $author, name: $name, description: null}')" \
+                | jq -r '.nest.uuid // empty') || return 1
+        fi
+        uuid=$(egg_api "$cookie_jar" POST /egg-repositories \
+            "$(jq -n --arg name "$name" --arg about "$about" --arg url "$url" --arg nest "$nest_uuid" \
+                '{name: $name, description: $about, git_repository: $url, default_nest_uuid: $nest, auto_sync: true}')" \
+            | jq -r '.egg_repository.uuid // empty') || return 1
+    fi
+    [[ -n $uuid ]] || return 1
+    egg_api "$cookie_jar" POST "/egg-repositories/${uuid}/sync" '{}' | jq -e '.found > 0' >/dev/null || return 1
+    printf '%s' "$uuid"
+}
+
+# Print the collection ID, egg ID, name and if it is an old copy, for every egg in a collection.
+# Pelican has two copies of many eggs, so the older Pterodactyl one is dropped.
+list_eggs() {
+    local cookie_jar=$1 repo=$2 page=1 eggs all=""
+    while true; do
+        eggs=$(egg_api "$cookie_jar" GET "/egg-repositories/${repo}/eggs?per_page=100&page=$page" \
+            | jq -r --arg repo "$repo" '.egg_repository_eggs.data[]
+                | [$repo, .uuid, (.exported_egg.name | gsub("\\s+"; " ")),
+                    (.path | split("/")[-1] | test("pterodactyl"; "i"))] | @tsv') || return 1
+        [[ -n $eggs ]] || break
+        all+="${eggs}"$'\n'
+        page=$((page + 1))
+    done
+    printf '%s' "$all" | sort -s -t $'\t' -k 4,4 | awk -F '\t' '!seen[$3]++'
+}
+
+# Pelican's Paper egg has rules the Panel can't read and no User Agent, so correct both and add it.
+add_pelican_paper() {
+    local cookie_jar=$1 repo=$2 egg nest status="" agent="CalagopusInstaller (https://github.com/LapisDevelop/CalagopusInstaller)"
+    if egg=$(curl -fsSL --max-time 30 https://raw.githubusercontent.com/pelican-eggs/minecraft/HEAD/java/paper/egg-paper.yaml 2>/dev/null) \
+        && nest=$(egg_api "$cookie_jar" GET "/egg-repositories/${repo}" | jq -er '.egg_repository.default_nest.uuid'); then
+        status=$(sed -E "s/^( +rules:) \{ *\}/\1 []/; /env_variable: USER_AGENT/{n;s|''|'${agent}'|}" <<< "$egg" \
+            | curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+            -b "$cookie_jar" -H 'Content-Type: application/yaml' --data-binary @- \
+            "http://127.0.0.1:8000/api/admin/nests/${nest}/eggs/import" 2>/dev/null || true)
+    fi
+    # 409 means it was added before.
+    [[ $status == "200" || $status == "409" ]] \
+        || warn "Could not add Pelican's newest Paper egg; the older one can't run Minecraft 26.1 or newer"
+}
+
+# Install the eggs with these names. $2 is the output of list_eggs.
+install_named_eggs() {
+    local cookie_jar=$1 list=$2 wanted repo uuid name match
+    local -a names installed=()
+    local missing=false
+    # Skip names that were typed twice.
+    mapfile -t names < <(tr ',' '\n' <<< "$EGGS" | awk '!seen[tolower($0)]++')
+    for wanted in "${names[@]}"; do
+        match=""
+        while IFS=$'\t' read -r repo uuid name _; do
+            if [[ ${name,,} == "${wanted,,}" ]]; then
+                match="/egg-repositories/${repo}/eggs/${uuid}/install"
+                break
+            fi
+        done <<< "$list"
+        if [[ -z $match ]]; then
+            missing=true
+            warn_unknown_egg "$wanted" "$(cut -f 3 <<< "$list")"
+        elif egg_api "$cookie_jar" POST "$match" '{}' >/dev/null; then
+            installed+=("$name")
+        else
+            missing=true
+            warn "Could not install the egg $name"
+        fi
+    done
+    if ((${#installed[@]} > 0)); then
+        printf -v name '%s, ' "${installed[@]}"
+        success "Installed eggs: ${name%, }"
+    fi
+    ! $missing
+}
+
+# The installation continues if this fails.
+set_up_eggs() {
+    local cookie_jar=$1 collection repo eggs list="" problem=false
+    [[ -n $EGG_REPOS && $EGG_REPOS != "none" ]] || return 0
+    info "Adding egg collections to the Panel"
+    for collection in ${EGG_REPOS//,/ }; do
+        if ! repo=$(add_egg_repo "$cookie_jar" "$collection") || ! eggs=$(list_eggs "$cookie_jar" "$repo"); then
+            warn "Could not load the eggs of $collection; add or sync it in the Panel under Admin > Egg Repositories"
+            problem=true
+            continue
+        fi
+        success "Added $collection ($(wc -l <<< "$eggs") eggs)"
+        if [[ $collection == "pelican-minecraft" && $eggs == *$'\tPaper\ttrue'* ]] \
+            && { [[ $EGGS == "all" ]] || { [[ ,${EGGS,,}, == *,paper,* && $list != *$'\tPaper\t'* ]]; }; }; then
+            add_pelican_paper "$cookie_jar" "$repo"
+        fi
+        list+="${eggs}"$'\n'
+        if [[ $EGGS == "all" ]]; then
+            jq -Rn '{egg_uuids: [inputs | split("\t")[1]]}' <<< "$eggs" \
+                | egg_api "$cookie_jar" POST "/egg-repositories/${repo}/eggs/install" "$(cat)" >/dev/null || problem=true
+        fi
+    done
+    [[ -n $EGGS && $EGGS != "none" ]] || return 0
+    if [[ $EGGS != "all" ]]; then
+        [[ -z $list ]] || install_named_eggs "$cookie_jar" "$list" || problem=true
+    elif ! $problem; then
+        success "Installed all eggs from these collections"
+    fi
+    if $problem; then warn "Install the missing eggs in the Panel under Admin > Egg Library"; fi
 }
 
 bootstrap_admin() {
@@ -1852,6 +2203,7 @@ bootstrap_admin() {
         || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
 
     [[ $DEPLOYMENT_MODE != "aio" ]] || set_up_integrated_node "$cookie_jar"
+    set_up_eggs "$cookie_jar"
 
     status=$(admin_database_status)
     [[ ${status%%|*} == "admin" ]] || die "the initial account was not stored as an administrator"
@@ -2259,6 +2611,16 @@ check_sftp() {
     fi
 }
 
+# Check the SFTP address shown to users.
+check_sftp_address() {
+    local wrong
+    wrong=$(compose exec -T db psql -U panel -d panel -At -c \
+        "SELECT count(*) FROM nodes WHERE sftp_host IS NULL AND COALESCE(public_url, url) LIKE 'http://localhost:%'" \
+        < /dev/null 2>/dev/null || true)
+    [[ ${wrong//$'\r'/} == [1-9]* ]] || return 0
+    warn "The Panel shows localhost as the SFTP address; set the node's SFTP host to ${GAME_ADDRESS:-$PUBLIC_IP} under Admin > Nodes"
+}
+
 check_wings() {
     local attempts=$1 panel_address
     if wings_responds "$attempts"; then
@@ -2296,6 +2658,7 @@ run_checks() {
         check_panel "$attempts"
         if [[ $DEPLOYMENT_MODE == "aio" ]]; then
             check_sftp "$attempts"
+            check_sftp_address
         fi
     fi
     if ((FAILED_CHECKS > 0)); then
@@ -2586,6 +2949,13 @@ create_game_ports() {
     fi
 }
 
+# Without Proxy Mode, the Panel shows its own page at the node's address.
+panel_proxy_is_off() {
+    local page
+    page=$(curl -fsS --max-time 15 "${PANEL_URL}/wings-proxy/$1/" 2>/dev/null) || return 1
+    [[ ${page,,} == *"<html"* ]]
+}
+
 # Pair Wings with the Panel. Returns 1 if it fails.
 pair_node() {
     local url code uuid attempt
@@ -2613,10 +2983,15 @@ pair_node() {
     fi
     create_game_ports "$uuid"
     if [[ $WINGS_ACCESS_MODE == "proxy" ]]; then
-        # Browsers reach this node through the Panel.
+        # Browsers reach this node through the Panel, but SFTP connects directly.
         panel_api PATCH "/api/admin/nodes/${uuid}" \
-            "$(jq -n --arg url "${PANEL_URL}/wings-proxy/${uuid}/" '{public_url: $url}')" \
+            "$(jq -n --arg url "${PANEL_URL}/wings-proxy/${uuid}/" --arg sftp "${GAME_ADDRESS:-$PUBLIC_IP}" \
+                '{public_url: $url, sftp_host: $sftp}')" \
             || { warn "Could not set the node's public URL: $(panel_problem)"; return 1; }
+        if panel_proxy_is_off "$uuid"; then
+            warn "Wings Proxy Mode is off on the Panel, so browsers can't reach this node"
+            warn "Set APP_ENABLE_WINGS_PROXY to true in the Panel's compose.yml, then run docker compose up -d there"
+        fi
     fi
     panel_api POST "/api/admin/nodes/${uuid}/pair" "$(jq -n --arg code "$code" '{pairing_code: $code}')" || {
         warn "Pairing failed: $(panel_problem)"
@@ -2919,7 +3294,7 @@ print_wings_summary() {
     if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
         access_note="Direct HTTPS through Caddy"
     else
-        access_note="Panel Wings Proxy Mode (enable APP_ENABLE_WINGS_PROXY on the Panel)"
+        access_note="Through the Panel (Wings Proxy Mode)"
     fi
 
     cat <<EOF
@@ -3148,6 +3523,7 @@ main() {
                 prompt_node_limits
                 prompt_game_ports
             fi
+            prompt_eggs
         fi
         prompt_swap
         check_install_target
