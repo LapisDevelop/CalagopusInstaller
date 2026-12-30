@@ -159,6 +159,24 @@ for value in 80 80% '80 %' ' 80 ' '"80%"'; do becomes normalize_percent "$value"
 accepts valid_percent 1 9 10 90 99 100
 rejects valid_percent '' 0 101 999 1000 -5 08 5.5 abc '80%%' '8 0'
 
+# --- Swap size ---
+for value in 2 2G 2gb '2 GB' '2 GiB' ' "2" '; do becomes normalize_swap_size "$value" 2; done
+accepts valid_swap_size 0 1 2 10 64
+rejects valid_swap_size '' 65 100 -1 02 1.5 abc '2 2' 512M
+
+# --- Game ports and address ---
+becomes normalize_game_ports ' 25565 - 25600, 30000 ' 25565-25600,30000
+becomes normalize_game_ports '25565 25566;25567,' 25565,25566,25567
+becomes normalize_game_ports '25565–25600' 25565-25600
+for value in - none None no ' "-" '; do becomes normalize_game_ports "$value" none; done
+accepts valid_game_ports none 1024 65535 25565-25600 25565-25565 25565-25600,30000 2020-2021 8001-8079
+rejects valid_game_ports '' 0 80 1023 65536 99999 25600-25565 25565- -25565 25565,,25566 25565-25566-25567 \
+    2019 2022 8000 8080 2000-3000 7000-9000 25565,8080 025565 abc '25565;id' $'25565\n1'
+becomes normalize_game_address ' https://Play.Example.com:25565/ ' play.example.com
+becomes normalize_game_address 203.0.113.010 203.0.113.10
+accepts valid_game_address 203.0.113.10 play.example.com
+rejects valid_game_address '' localhost 256.1.1.1 'a b.example.com'
+
 # --- Options ---
 option_sets DOMAIN panel.example.com --domain https://Panel.example.com/
 option_sets PANEL_URL https://panel.example.com --panel-url panel.example.com/admin
@@ -167,9 +185,12 @@ option_sets PUBLIC_IP 203.0.113.10 --public-ip http://203.0.113.10/
 option_sets DEPLOYMENT_MODE aio --mode All-in-One
 option_sets MEMORY_PERCENT 80 --memory-percent 80%
 option_sets DISK_PERCENT 70 --disk-percent ' 70 '
+option_sets GAME_PORTS 25565-25600,30000 --game-ports '25565 - 25600, 30000'
+option_sets GAME_ADDRESS play.example.com --game-address Play.Example.com
+option_sets SWAP_SIZE 2 --swap-size 2GB
 option_sets ADMIN_EMAIL admin@example.com --admin-email mailto:admin@Example.com
 for option in --domain --mode --public-ip --admin-username --admin-email --admin-first-name --admin-last-name \
-    --panel-url --node-name --location --memory-percent --disk-percent; do
+    --panel-url --node-name --location --memory-percent --disk-percent --game-ports --game-address --swap-size; do
     option_error "$option requires" "$option"
 done
 option_error 'unknown option' --nope
@@ -181,6 +202,10 @@ option_error 'more than once' --mode wings --aio
 option_error 'invalid Panel URL' --panel-url localhost
 option_error 'from 1 to 100' --memory-percent 0
 option_error 'from 1 to 100' --disk-percent 101
+option_error 'from 1024 to 65535' --game-ports 80
+option_error 'without 2019, 2022, 8000 and 8080' --game-ports 8000-8100
+option_error 'invalid game address' --game-address localhost
+option_error 'from 0 to 64' --swap-size 65
 option_error '3-255 characters' --node-name ab
 option_error '3-255 characters' --location ''
 

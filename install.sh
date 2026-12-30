@@ -22,8 +22,8 @@ readonly PANEL_COMPOSE_BASE_URL="https://raw.githubusercontent.com/calagopus/pan
 readonly WINGS_COMPOSE_URL="https://raw.githubusercontent.com/calagopus/wings/refs/heads/main/compose.local.yml"
 
 # Keep in sync with compatibility table in README.md (ID:VERSION_ID from /etc/os-release).
-readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04 debian:13"
-readonly UNTESTED_SYSTEMS="debian:11 debian:12"
+readonly TESTED_SYSTEMS="ubuntu:26.10 ubuntu:26.04  ubuntu:24.04 ubuntu:22.04 debian:13 debian:12"
+readonly UNTESTED_SYSTEMS="debian:11"
 
 DOCKER_REPO_OS=""
 DOCKER_REPO_SUITE=""
@@ -61,6 +61,11 @@ NODE_LOCATION=""
 # Memory and disk for game servers, in %; 90 if empty.
 MEMORY_PERCENT=""
 DISK_PERCENT=""
+# Ports for game servers ("none" to skip) and the address players see.
+GAME_PORTS=""
+GAME_ADDRESS=""
+# Swap in GiB: 0 for none, empty to change nothing.
+SWAP_SIZE=""
 ASKED_INTERACTIVELY=false
 # When the user chooses to change their answers, the earlier ones become the defaults.
 EDITING=false
@@ -225,6 +230,9 @@ Options:
   --location NAME         Panel location for the node; created if it does not exist
   --memory-percent N      Memory for game servers, in % of the total (default: 90)
   --disk-percent N        Disk for game servers, in % of the total (default: 90)
+  --game-ports PORTS      Ports to create for game servers, e.g., 25565-25600,30000
+  --game-address ADDRESS  IP or domain shown to players (default: the server's IPv4)
+  --swap-size N           Set the server's swap to N GiB; 0 turns it off
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
 
@@ -310,6 +318,21 @@ parse_options() {
                 (($# >= 2)) || die "--disk-percent requires a number"
                 DISK_PERCENT=$(normalize_percent "$2")
                 valid_percent "$DISK_PERCENT" || die "--disk-percent must be a number from 1 to 100"
+                shift 2 ;;
+            --game-ports)
+                (($# >= 2)) || die "--game-ports requires a port or range"
+                GAME_PORTS=$(normalize_game_ports "$2")
+                valid_game_ports "$GAME_PORTS" || die "--game-ports must be $GAME_PORTS_RULE"
+                shift 2 ;;
+            --game-address)
+                (($# >= 2)) || die "--game-address requires an IP or domain"
+                GAME_ADDRESS=$(normalize_game_address "$2")
+                valid_game_address "$GAME_ADDRESS" || die "invalid game address: $2"
+                shift 2 ;;
+            --swap-size)
+                (($# >= 2)) || die "--swap-size requires a number"
+                SWAP_SIZE=$(normalize_swap_size "$2")
+                valid_swap_size "$SWAP_SIZE" || die "--swap-size must be a number of GiB from 0 to 64"
                 shift 2 ;;
             --skip-dns-check) SKIP_DNS_CHECK=true; shift ;;
             -h|--help) usage; exit 0 ;;
@@ -402,6 +425,29 @@ normalize_percent() {
     trim "${value%\%}"
 }
 
+# "2 GB" becomes "2".
+normalize_swap_size() {
+    local value
+    value=$(clean_input "$1")
+    value=${value,,}
+    value=${value%b}
+    value=${value%i}
+    trim "${value%g}"
+}
+
+# "25565 - 25600, 30000" becomes "25565-25600,30000", and "-" becomes "none".
+normalize_game_ports() {
+    local value
+    value=$(clean_input "$1")
+    value=$(sed -E 's/[[:space:]]*(-|–)[[:space:]]*/-/g; s/[[:space:],;]+/,/g; s/^,//; s/,$//' <<< "${value,,}")
+    [[ $value != "-" && $value != "no" ]] || value="none"
+    printf '%s' "$value"
+}
+
+normalize_game_address() {
+    normalize_ipv4 "$1"
+}
+
 normalize_mode() {
     local value
     value=$(clean_input "$1")
@@ -461,6 +507,32 @@ valid_panel_url() {
 
 valid_percent() {
     [[ $1 =~ ^[1-9][0-9]{0,2}$ ]] && (($1 <= 100))
+}
+
+valid_swap_size() {
+    [[ $1 =~ ^(0|[1-9][0-9]?)$ ]] && (($1 <= 64))
+}
+
+readonly GAME_PORTS_RULE="ports from 1024 to 65535 without 2019, 2022, 8000 and 8080, e.g., 25565-25600,30000"
+
+# Calagopus and Caddy use the ports that are refused here.
+valid_game_ports() {
+    local part first last used
+    local -a parts
+    [[ $1 != "none" ]] || return 0
+    [[ $1 =~ ^[1-9][0-9]{3,4}(-[1-9][0-9]{3,4})?(,[1-9][0-9]{3,4}(-[1-9][0-9]{3,4})?)*$ ]] || return 1
+    IFS=, read -r -a parts <<< "$1"
+    for part in "${parts[@]}"; do
+        first=${part%-*} last=${part#*-}
+        ((first >= 1024 && last <= 65535 && first <= last)) || return 1
+        for used in 2019 2022 8000 8080; do
+            ((used < first || used > last)) || return 1
+        done
+    done
+}
+
+valid_game_address() {
+    validate_ipv4 "$1" || valid_domain "$1"
 }
 
 valid_panel_name() {
@@ -601,6 +673,8 @@ EOF
             || die "--panel-url, --node-name and --location apply only to Wings installations"
         [[ $DEPLOYMENT_MODE == "aio" || ( -z $MEMORY_PERCENT && -z $DISK_PERCENT ) ]] \
             || die "--memory-percent and --disk-percent do not apply to Panel only, because it has no node"
+        [[ $DEPLOYMENT_MODE == "aio" || ( -z $GAME_PORTS && -z $GAME_ADDRESS ) ]] \
+            || die "--game-ports and --game-address do not apply to Panel only, because it has no node"
     fi
 
     if [[ $DEPLOYMENT_MODE != "wings" && -z $IMAGE_VARIANT ]]; then
@@ -852,7 +926,8 @@ prompt_pairing_inputs() {
         # Without --panel-url, an unattended installation leaves Wings waiting to be paired.
         if ! $PAIR_ONLY; then
             if ! $ASKED_INTERACTIVELY || ! has_terminal; then
-                [[ -z $NODE_NAME && -z $NODE_LOCATION && -z $PANEL_API_KEY && -z $MEMORY_PERCENT && -z $DISK_PERCENT ]] || die "to pair this node, also provide --panel-url"
+                [[ -z $NODE_NAME && -z $NODE_LOCATION && -z $PANEL_API_KEY && -z $MEMORY_PERCENT && -z $DISK_PERCENT \
+                    && -z $GAME_PORTS && -z $GAME_ADDRESS ]] || die "to pair this node, also provide --panel-url"
                 return 0
             fi
             [[ ${PREVIOUS[pair]:-} == "no" ]] && default="no"
@@ -885,6 +960,7 @@ prompt_pairing_inputs() {
     ask_panel_api_key
     prompt_node_details || die "cannot pair with the Panel; fix the problem above and try again"
     prompt_node_limits
+    prompt_game_ports
 }
 
 total_memory_mib() { awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo; }
@@ -918,6 +994,42 @@ prompt_node_limits() {
     [[ -n $DISK_PERCENT ]] || ask_percent DISK_PERCENT "Disk" "$(total_disk_mib)" "${PREVIOUS[disk_percent]:-90}"
 }
 
+prompt_game_ports() {
+    local default=${PREVIOUS[game_ports]:-25565-25600}
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        [[ -z $GAME_ADDRESS || -n $GAME_PORTS ]] || die "--game-address also needs --game-ports"
+        return 0
+    fi
+    while [[ -z $GAME_PORTS ]]; do
+        read_terminal -r -p "Ports for game servers (- for none) [$default]: " GAME_PORTS
+        GAME_PORTS=$(normalize_game_ports "${GAME_PORTS:-$default}")
+        valid_game_ports "$GAME_PORTS" && break
+        warn "Enter $GAME_PORTS_RULE."
+        GAME_PORTS=""
+    done
+    [[ $GAME_PORTS != "none" ]] || return 0
+    default=${PREVIOUS[game_address]:-$PUBLIC_IP}
+    while [[ -z $GAME_ADDRESS ]]; do
+        read_terminal -r -p "IP or domain shown to players [$default]: " GAME_ADDRESS
+        GAME_ADDRESS=$(normalize_game_address "${GAME_ADDRESS:-$default}")
+        valid_game_address "$GAME_ADDRESS" && break
+        warn "Enter an IPv4 address or a domain, e.g., play.example.com."
+        GAME_ADDRESS=""
+    done
+}
+
+# The Panel's request for creating the game ports.
+game_ports_json() {
+    jq -n --arg ports "$GAME_PORTS" --arg address "${GAME_ADDRESS:-$PUBLIC_IP}" \
+        '{ip: "0.0.0.0", ip_alias: $address,
+          ports: ($ports | split(",") | map(split("-") | map(tonumber) | range(.[0]; .[-1] + 1)) | unique)}'
+}
+
+report_game_ports() {
+    success "Game servers can use the ports $GAME_PORTS on ${GAME_ADDRESS:-$PUBLIC_IP}"
+    info "If your hosting provider has a firewall, open these ports there too"
+}
+
 # Save only the details needed to resume safely.
 write_config() {
     {
@@ -944,6 +1056,10 @@ write_config() {
             printf 'MEMORY_PERCENT=%q\n' "$MEMORY_PERCENT"
             printf 'DISK_PERCENT=%q\n' "$DISK_PERCENT"
         fi
+        if [[ -n $GAME_PORTS ]]; then
+            printf 'GAME_PORTS=%q\n' "$GAME_PORTS"
+            printf 'GAME_ADDRESS=%q\n' "$GAME_ADDRESS"
+        fi
     } > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
 }
@@ -953,6 +1069,7 @@ load_config() {
     # Node options given now replace the saved ones.
     local new_panel_url=$PANEL_URL new_node_name=$NODE_NAME new_node_location=$NODE_LOCATION
     local new_memory_percent=$MEMORY_PERCENT new_disk_percent=$DISK_PERCENT
+    local new_game_ports=$GAME_PORTS new_game_address=$GAME_ADDRESS
     # Values are validated before this root-only file is written.
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
@@ -961,6 +1078,8 @@ load_config() {
     NODE_LOCATION=${new_node_location:-$NODE_LOCATION}
     MEMORY_PERCENT=${new_memory_percent:-$MEMORY_PERCENT}
     DISK_PERCENT=${new_disk_percent:-$DISK_PERCENT}
+    GAME_PORTS=${new_game_ports:-$GAME_PORTS}
+    GAME_ADDRESS=${new_game_address:-$GAME_ADDRESS}
     DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-aio}
     IMAGE_VARIANT=${IMAGE_VARIANT:-basic}
     if [[ $DEPLOYMENT_MODE == "wings" && -z $WINGS_ACCESS_MODE ]]; then
@@ -1044,9 +1163,140 @@ check_host() {
     ((memory_mb >= 1024)) || warn "Only ${memory_mb} MiB RAM detected. Calagopus recommends at least 1 GiB."
     if [[ $IMAGE_VARIANT == "heavy" ]]; then
         ((memory_mb >= 2048)) \
-            || warn "At least 2 GiB of RAM is recommended for the Heavy image; only ${memory_mb} MiB detected. Adding swap helps if a build runs out of memory."
+            || warn "At least 2 GiB of RAM is recommended for the Heavy image; only ${memory_mb} MiB detected."
         ((disk_mb >= 10240)) \
             || warn "At least 10 GiB of free disk space is recommended for the Heavy image; only $((disk_mb / 1024)) GiB is available. Extension builds may fail without more space."
+    fi
+}
+
+total_swap_mib() { awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo; }
+
+# Is the swap already this many GiB? Linux uses the first 4 KiB of a swap file, so 2 GiB shows as 2047 MiB.
+swap_is() {
+    local difference=$(($(total_swap_mib) - $1 * 1024))
+    ((difference == 0 || ($1 > 0 && difference == -1)))
+}
+
+mib_as_gib() { awk -v mib="$1" 'BEGIN {printf "%.1f", mib / 1024}'; }
+
+# Leave at least 3 GiB of disk space for Calagopus.
+swap_fits() {
+    (($(df -Pk / | awk 'NR == 2 {print int($4 / 1048576)}') >= $1 + 3))
+}
+
+ask_swap_size() {
+    local default=${PREVIOUS[swap_size]:-2}
+    [[ $default != 0 ]] || default=2
+    while true; do
+        read_terminal -r -p "Swap size in GiB [$default]: " SWAP_SIZE
+        SWAP_SIZE=$(normalize_swap_size "${SWAP_SIZE:-$default}")
+        if ! valid_swap_size "$SWAP_SIZE" || [[ $SWAP_SIZE == 0 ]]; then
+            warn "Enter a number from 1 to 64."
+        elif ! swap_fits "$SWAP_SIZE"; then
+            warn "There is not enough free disk space for that; choose a smaller size."
+        else
+            return 0
+        fi
+    done
+}
+
+# An empty SWAP_SIZE changes nothing.
+prompt_swap() {
+    local answer default low_memory=false
+    if [[ -n $SWAP_SIZE ]]; then
+        [[ $SWAP_SIZE == 0 ]] || swap_is "$SWAP_SIZE" || swap_fits "$SWAP_SIZE" \
+            || die "not enough free disk space for $SWAP_SIZE GiB of swap"
+        return 0
+    fi
+    (($(total_memory_mib) >= 2048)) || low_memory=true
+    if (($(total_swap_mib) > 0)); then
+        $ASKED_INTERACTIVELY && has_terminal || return 0
+        case "${PREVIOUS[swap_size]:-}" in
+            "") default=1 ;;
+            0) default=3 ;;
+            *) default=2 ;;
+        esac
+        printf 'This server already has %s GiB of swap.\n' "$(mib_as_gib "$(total_swap_mib)")"
+        printf '  1) Keep it\n  2) Change its size\n  3) Turn it off%s\n' "$($low_memory && printf ' (not recommended with this little memory)')"
+        while true; do
+            read_terminal -r -p "Selection [$default]: " answer
+            answer=$(clean_input "$answer")
+            answer=${answer%[.)]}
+            case "${answer:-$default}" in
+                1) return 0 ;;
+                2) ask_swap_size; return 0 ;;
+                3) SWAP_SIZE=0; return 0 ;;
+                *) warn "Choose 1, 2 or 3." ;;
+            esac
+        done
+    fi
+
+    default="no"
+    if $low_memory; then
+        default="yes"
+        warn "This server has little memory and no swap, so it may stop responding if memory runs out"
+    fi
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        if $low_memory; then info "Add --swap-size 2 to create 2 GiB of swap"; fi
+        return 0
+    fi
+    case "${PREVIOUS[swap_size]:-}" in
+        "") ;;
+        0) default="no" ;;
+        *) default="yes" ;;
+    esac
+    if confirm_default "Create a swap file?" "$default"; then
+        ask_swap_size
+    else
+        SWAP_SIZE=0
+    fi
+}
+
+# Create the chosen swap remove any old swap after the new one works.
+# The installation continues if this fails.
+set_up_swap() {
+    local file="/swapfile" number=2 old used available
+    local -a old_swaps=()
+    [[ -n $SWAP_SIZE ]] && ! swap_is "$SWAP_SIZE" || return 0
+    mapfile -t old_swaps < <(awk 'NR > 1 {print $1}' /proc/swaps)
+    if [[ $SWAP_SIZE != 0 ]]; then
+        while [[ -e $file ]]; do file="/swapfile$number" number=$((number + 1)); done
+        info "Creating a $SWAP_SIZE GiB swap file"
+        if ! { (umask 077 && fallocate -l "${SWAP_SIZE}G" "$file") && mkswap "$file" >/dev/null && swapon "$file"; }; then
+            rm -f "$file"
+            warn "Could not create swap on this server; continuing without changing it"
+            return 0
+        fi
+    else
+        ((${#old_swaps[@]} > 0)) || return 0
+        info "Turning swap off"
+        read -r used available < <(awk '/^(SwapTotal|SwapFree|MemAvailable):/ {v[$1] = $2} END {print v["SwapTotal:"] - v["SwapFree:"], v["MemAvailable:"]}' /proc/meminfo)
+        if ((available < used + 262144)); then
+            warn "The swap is in use and there is not enough free memory to turn it off; leaving it on"
+            return 0
+        fi
+    fi
+    for old in "${old_swaps[@]}"; do
+        if ! swapoff "$old"; then
+            warn "Could not turn off the old swap $old"
+            continue
+        fi
+        if [[ $old == /dev/zram* ]] || { [[ -f $old ]] && ! grep -Eq "^${old}[[:space:]]" /etc/fstab; }; then
+            warn "$old was set up by another program and may come back after a restart"
+        fi
+        # Only swap files deleted
+        [[ ! -f $old ]] || rm -f "$old"
+    done
+    if ((${#old_swaps[@]} > 0)); then
+        cp -p /etc/fstab /etc/fstab.calagopus-backup
+        sed -i -E 's/^([^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]])/#\1/' /etc/fstab
+    fi
+    if [[ $SWAP_SIZE != 0 ]]; then
+        # Turn it on after every restart.
+        printf '\n%s none swap sw 0 0\n' "$file" >> /etc/fstab
+        success "Swap is on: $(mib_as_gib "$(total_swap_mib)") GiB"
+    else
+        success "Swap is off"
     fi
 }
 
@@ -1115,6 +1365,9 @@ confirm_install() {
             limits=$'\n'"  Node:         ${NODE_NAME} in ${NODE_LOCATION}"
         fi
         limits+=$'\n'"  Node limits:  ${MEMORY_PERCENT:-90}% memory, ${DISK_PERCENT:-90}% disk"
+        if [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]]; then
+            limits+=$'\n'"  Game ports:   ${GAME_PORTS} on ${GAME_ADDRESS:-$PUBLIC_IP}"
+        fi
     fi
     case "$DEPLOYMENT_MODE" in
         aio) mode_name="All-in-One (Panel + Wings)" ;;
@@ -1127,6 +1380,16 @@ confirm_install() {
         address="https://${DOMAIN}"
     else
         address="Panel Wings Proxy Mode via ${PUBLIC_IP}"
+    fi
+
+    if [[ -n $SWAP_SIZE ]] && ! swap_is "$SWAP_SIZE"; then
+        if [[ $SWAP_SIZE == 0 ]]; then
+            limits+=$'\n'"  Swap:         turn off"
+        elif (($(total_swap_mib) > 0)); then
+            limits+=$'\n'"  Swap:         ${SWAP_SIZE} GiB (instead of $(mib_as_gib "$(total_swap_mib)") GiB)"
+        else
+            limits+=$'\n'"  Swap:         ${SWAP_SIZE} GiB (new)"
+        fi
     fi
 
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
@@ -1159,6 +1422,13 @@ EOF
 # Keep the current answers as defaults and ask every question again.
 start_editing() {
     PREVIOUS[mode]=$DEPLOYMENT_MODE
+    if [[ -n $GAME_PORTS ]]; then PREVIOUS[game_ports]=${GAME_PORTS/#none/-}; fi
+    # The server's own IP may be detected differently next time.
+    if [[ $GAME_ADDRESS == "$PUBLIC_IP" ]]; then unset 'PREVIOUS[game_address]'
+    elif [[ -n $GAME_ADDRESS ]]; then PREVIOUS[game_address]=$GAME_ADDRESS; fi
+    GAME_PORTS="" GAME_ADDRESS=""
+    PREVIOUS[swap_size]=$SWAP_SIZE
+    SWAP_SIZE=""
     # Answers that do not apply to the chosen mode are kept from earlier rounds.
     if [[ -n $DOMAIN ]]; then
         PREVIOUS[domain]=$DOMAIN
@@ -1495,8 +1765,8 @@ admin_login_json() {
         | jq -Rs 'split("\u0000") as $value | {user: $value[0], password: $value[1], captcha: ""}'
 }
 
-# Set how much memory and disk the All-in-One's game servers can use.
-set_integrated_node_limits() {
+# Set the memory, disk and ports for the All-in-One's game servers.
+set_up_integrated_node() {
     local cookie_jar=$1 api="http://127.0.0.1:8000/api/admin/nodes" uuid memory disk
     memory=$(node_memory_mib)
     disk=$(node_disk_mib)
@@ -1508,6 +1778,13 @@ set_integrated_node_limits() {
         success "Game servers can use $memory MiB memory and $disk MiB disk"
     else
         warn "Could not set the memory and disk limits; set them in the Panel under Admin > Nodes"
+    fi
+    [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || return 0
+    if [[ -n $uuid ]] && game_ports_json | curl -fsS --max-time 30 -o /dev/null -b "$cookie_jar" \
+        -H 'Content-Type: application/json' --data-binary @- "${api}/${uuid}/allocations"; then
+        report_game_ports
+    else
+        warn "Could not create the game ports; create them in the Panel under Admin > Nodes > Allocations"
     fi
 }
 
@@ -1574,7 +1851,7 @@ bootstrap_admin() {
     [[ $http_status == "200" ]] \
         || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
 
-    [[ $DEPLOYMENT_MODE != "aio" ]] || set_integrated_node_limits "$cookie_jar"
+    [[ $DEPLOYMENT_MODE != "aio" ]] || set_up_integrated_node "$cookie_jar"
 
     status=$(admin_database_status)
     [[ ${status%%|*} == "admin" ]] || die "the initial account was not stored as an administrator"
@@ -2096,7 +2373,7 @@ ask_panel_api_key() {
         if [[ -z $PANEL_API_KEY ]]; then
             if ! $from_prompt; then
                 info "Create an API key in the Panel under Account > API Keys, with these admin permissions:"
-                printf '    locations.read, locations.create, nodes.read, nodes.create, nodes.update, nodes.reset-token\n'
+                printf '    locations.read, locations.create, nodes.read, nodes.create, nodes.update, nodes.reset-token, nodes.allocations\n'
             fi
             from_prompt=true
             read_password_masked "Panel API key${PREVIOUS[panel_api_key]:+ (press Enter to keep the current one)}: " PANEL_API_KEY
@@ -2297,6 +2574,18 @@ create_node() {
     printf '%s\n' "$uuid"
 }
 
+# Ports that already exist are kept. Pairing continues if this fails.
+create_game_ports() {
+    local uuid=$1
+    [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || return 0
+    if panel_api POST "/api/admin/nodes/${uuid}/allocations" "$(game_ports_json)"; then
+        report_game_ports
+    else
+        warn "Could not create the game ports: $(panel_problem)"
+        warn "Create them in the Panel under Admin > Nodes > Allocations"
+    fi
+}
+
 # Pair Wings with the Panel. Returns 1 if it fails.
 pair_node() {
     local url code uuid attempt
@@ -2322,6 +2611,7 @@ pair_node() {
         select_location || return 1
         uuid=$(create_node "$url") || return 1
     fi
+    create_game_ports "$uuid"
     if [[ $WINGS_ACCESS_MODE == "proxy" ]]; then
         # Browsers reach this node through the Panel.
         panel_api PATCH "/api/admin/nodes/${uuid}" \
@@ -2854,14 +3144,19 @@ main() {
             prompt_pairing_inputs
         else
             prompt_admin_inputs
-            [[ $DEPLOYMENT_MODE != "aio" ]] || prompt_node_limits
+            if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+                prompt_node_limits
+                prompt_game_ports
+            fi
         fi
+        prompt_swap
         check_install_target
         check_ports_free
         check_domain_free
         confirm_install && break
         start_editing
     done
+    set_up_swap
     install_prerequisites
     install -d -m 700 "$INSTALL_DIR"
     write_config
