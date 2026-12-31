@@ -323,6 +323,98 @@ unset -f curl
 rm -rf "$egg_test"
 EGG_REPOS="" EGGS=""
 
+# --- Backups ---
+for value in 1h hourly 'Every hour' '1 hour' '"1H"'; do becomes normalize_backup_schedule "$value" 1h; done
+for value in 6h '6 hours' 'every 6 hours'; do becomes normalize_backup_schedule "$value" 6h; done
+for value in daily 24h '1 d' 'Every day'; do becomes normalize_backup_schedule "$value" daily; done
+becomes normalize_backup_schedule 7d weekly
+becomes normalize_backup_schedule Month monthly
+becomes normalize_backup_schedule never off
+accepts valid_backup_schedule 1h 2h 3h 4h 6h 8h 12h daily weekly monthly off
+rejects valid_backup_schedule '' h 0h 5h 7h 24h 6 yearly '6h;id'
+accepts valid_backup_keep 1 7 1000
+rejects valid_backup_keep '' 0 07 -1 1001 99999 1.5 all
+becomes backup_schedule_text 1h 'every hour'
+becomes backup_schedule_text 12h 'every 12 hours'
+becomes backup_schedule_minutes 6h 360
+loads published '' BACKUP_SCHEDULE ''
+loads published 'BACKUP_SCHEDULE=6h' BACKUP_KEEP 7
+loads published $'BACKUP_SCHEDULE=6h\nBACKUP_KEEP=20' BACKUP_KEEP 20 --backup-every weekly
+loads published $'BACKUP_SCHEDULE=6h\nBACKUP_KEEP=20' BACKUP_SCHEDULE weekly --backup-every weekly
+loads published $'BACKUP_SCHEDULE=6h\nBACKUP_KEEP=20' BACKUP_KEEP 3 --backup-keep 3
+loads published 'BACKUP_SCHEDULE=off' BACKUP_KEEP 'also needs --backup-every' --backup-keep 3
+loads published '' BACKUP_KEEP 'also needs --backup-every' --backup-keep 3
+loads published 'DEPLOYMENT_MODE=wings' BACKUP_SCHEDULE 'only to Panel and AIO installations' --backup-every daily
+# newer FIRST SECOND: is the first version newer than the second?
+newer() { version_is_newer "${1% *}" "${1#* }"; }
+accepts newer '1.10.0 1.9.9' '1.2.12 1.2.11' '2.0.0 1.99.99'
+rejects newer '1.2.11 1.2.11' '1.9.9 1.10.0' '1.2.10 1.2.11'
+backup_paths=$'backup.info\ndatabase.sql.gz\ncompose.yml\n.installer.conf\n.installer-state\nwings-config.yml\ncaddy/Caddyfile\ncalagopus-wings/\ncalagopus-wings/config.yml'
+backup_paths+=$'\ndata/\ndata/assets/a b;$x..txt\nbuild/extensions/dev.a.b.c7s.zip\nbuild/extension-migrations/\nbuild/translations/overrides/en.json'
+accepts valid_backup_paths "$backup_paths" data/..a data/a../b
+for value in /etc/passwd ../x data/../x data/.. .. database build/binaries/x data2/x etc/passwd backupxinfo './data/x' ''; do
+    rejects valid_backup_paths "$backup_paths"$'\n'"$value"
+done
+backup_details=$'created=20261231T085752Z\nversion=1.2.11\nmode=aio'
+[[ $(backup_info version "$backup_details") == 1.2.11 && -z $(backup_info size "$backup_details") ]] && ok=true || ok=false
+report $ok 'the details of a backup should be read'
+key_test=$(mktemp)
+printf '      - PORT=8000\n      - APP_ENCRYPTION_KEY=abc # note\n      # - APP_ENCRYPTION_KEY=old\n' > "$key_test"
+becomes encryption_key_line "$key_test" '      - APP_ENCRYPTION_KEY=abc # note'
+CONFIG_FILE=$key_test
+printf 'A=1\nBACKUP_SCHEDULE=off\nB=2\n' > "$key_test"
+save_setting BACKUP_SCHEDULE 6h
+[[ $(cat "$key_test") == $'A=1\nB=2\nBACKUP_SCHEDULE=6h' ]] && ok=true || ok=false
+report $ok 'a saved setting should be replaced'
+menu_test=$(mktemp -d)
+is_installed "$menu_test" && ok=false || ok=true
+report $ok 'an empty folder should not count as an installation'
+[[ -z $(saved_setting "$menu_test" BACKUP_SCHEDULE) ]] && ok=true || ok=false
+report $ok 'a setting without a file should be empty'
+cp "$key_test" "$menu_test/.installer.conf"
+[[ $(saved_setting "$menu_test" BACKUP_SCHEDULE) == 6h ]] && is_installed "$menu_test" && ok=true || ok=false
+report $ok 'a saved setting should be read'
+printf "BACKUP_SCHEDULE=%q\n" '' > "$menu_test/.installer.conf"
+[[ -z $(saved_setting "$menu_test" BACKUP_SCHEDULE) ]] && ok=true || ok=false
+report $ok 'an empty saved setting should be read as empty'
+touch "$menu_test/compose.yml"
+echo private > "$menu_test/.installer-state"
+is_published "$menu_test" && ok=false || ok=true
+report $ok 'an unfinished installation should not count as finished'
+echo published > "$menu_test/.installer-state"
+is_published "$menu_test" && ok=true || ok=false
+report $ok 'a finished installation should be recognized'
+rm -rf "$menu_test"
+CONFIG_FILE=""
+rm -f "$key_test"
+
+# --- S3 storage ---
+becomes normalize_s3_endpoint ' "HTTPS://S3.example.com:443/" ' https://s3.example.com:443
+becomes normalize_s3_endpoint s3.example.com https://s3.example.com
+becomes normalize_s3_endpoint https://s3.example.com/storage/v1 ''
+becomes normalize_s3_endpoint https://s3.example.com?x ''
+accepts valid_s3_region us-east-1 auto garage eu_1
+rejects valid_s3_region '' 'a b' -x 'a/b' 'a;id'
+accepts valid_s3_bucket abc my.bucket-1 My_Bucket
+rejects valid_s3_bucket '' ab a/b 'a b' -abc abc- 'a?b' "$(repeat a 64)"
+accepts valid_s3_key AKIAIOSFODNN7EXAMPLE 'a/b+c="$x' "$(repeat a 255)"
+rejects valid_s3_key '' 'a b' $'a\nb' "$(repeat a 256)"
+becomes default_s3_region https://s3.eu-central-1.amazonaws.com eu-central-1
+becomes default_s3_region https://s3.us-west-004.backblazeb2.com us-west-004
+becomes default_s3_region https://abc.r2.cloudflarestorage.com auto
+becomes default_s3_region https://minio.example.com:9000 us-east-1
+[[ $(hmac_sha256 4a656665 'what do ya want for nothing?') == 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843 ]] && ok=true || ok=false
+report $ok 'hmac_sha256 should match the example of RFC 4231'
+s3_saved=$'BACKUP_STORAGE=s3\nS3_ENDPOINT=https://s3.eu-west-1.amazonaws.com\nS3_REGION=custom\nS3_BUCKET=old\nS3_ACCESS_KEY=k'
+loads private "$s3_saved" S3_REGION custom
+loads private "$s3_saved" S3_REGION custom --s3-bucket new
+loads private "$s3_saved" S3_REGION custom --s3-endpoint https://s3.eu-west-1.amazonaws.com
+loads private "$s3_saved" S3_REGION eu-north-1 --s3-endpoint https://s3.eu-north-1.amazonaws.com
+loads private "$s3_saved" S3_BUCKET new --s3-bucket new
+loads private '' BACKUP_STORAGE '--s3-bucket and --s3-access-key' --s3-endpoint https://s3.example.com
+loads private '' BACKUP_STORAGE '--s3-bucket and --s3-access-key' --s3-bucket new
+loads published "$s3_saved" S3_BUCKET $'Backup Configurations\nold' --s3-bucket new
+
 # --- Options ---
 option_sets DOMAIN panel.example.com --domain https://Panel.example.com/
 option_sets PANEL_URL https://panel.example.com --panel-url panel.example.com/admin
@@ -370,6 +462,40 @@ option_error 'from 1 to 65535' --smtp-port 0
 option_error 'starttls, tls or none' --smtp-security maybe
 option_error '1-255 characters' --smtp-username ''
 option_error 'invalid sender address' --smtp-from example.com
+option_sets S3_ENDPOINT https://s3.example.com --s3-endpoint https://S3.example.com/
+option_sets BACKUP_STORAGE s3 --s3-endpoint https://s3.example.com
+option_sets S3_REGION eu-1 --s3-region ' eu-1 '
+option_sets S3_BUCKET my-bucket --s3-bucket '"my-bucket"'
+option_sets S3_ACCESS_KEY abc --s3-access-key abc
+option_error 'invalid S3 endpoint' --s3-endpoint 'a b'
+option_error 'leave out the bucket' --s3-endpoint https://s3.example.com/bucket
+option_error 'invalid S3 region' --s3-region 'a b'
+option_error 'invalid S3 bucket' --s3-bucket a/b
+option_error 'invalid S3 access key' --s3-access-key ''
+for option in --s3-endpoint --s3-region --s3-bucket --s3-access-key; do option_error 'requires' "$option"; done
+option_sets BACKUP_SCHEDULE 6h --backup-every "6 hours"
+option_sets BACKUP_SCHEDULE off --update --backup-every off
+option_sets BACKUP_KEEP 30 --finish --backup-every daily --backup-keep 30
+option_sets BACKUP true --backup
+option_sets RESTORE_FILE '/tmp/a b.tar.gz' --yes --restore '/tmp/a b.tar.gz'
+option_error '--restore requires' --restore
+option_error '--restore requires' --restore ''
+option_error 'must be 1h' --backup-every 5h
+option_error 'from 1 to 1000' --backup-keep 0
+option_error 'cannot be used with' --backup-every off --backup-keep 3
+for option in --backup-every --backup-keep; do option_error 'requires' "$option"; done
+for option in --update --check --finish --pair --switch-to-heavy; do
+    option_error 'cannot be combined' --backup "$option"
+    option_error 'cannot be combined' "$option" --restore a.tar.gz
+done
+option_error 'cannot be combined' --backup --restore a.tar.gz
+option_error 'only to Panel and AIO' --backup --wings-only
+option_error 'only to Panel and AIO' --restore a.tar.gz --wings-only
+option_error 'only to Panel and AIO' --backup-every daily --wings-only
+for option in --check --pair --switch-to-heavy --backup; do
+    option_error 'only be combined with' --backup-every daily "$option"
+done
+option_error 'only to --restore' --yes
 option_error 'invalid game address' --game-address localhost
 option_error 'from 0 to 64' --swap-size 65
 option_error 'must be all, none' --egg-repos minecraft

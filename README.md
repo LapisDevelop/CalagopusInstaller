@@ -43,6 +43,8 @@ The installer asks which one you want. For Panel images, Wings access, and conve
 - [Memory, disk, swap, game ports, and SFTP port](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) set up for you
 - [Egg collections and eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) added during installation
 - [Outgoing mail and two-factor authentication](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) for the Panel
+- [Panel backups and restore](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups#panel-backups), and local or S3 storage for [game server backups](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups#game-server-backups)
+- A [menu](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) for updates, checks, backups and more when you run the installer again
 - [Updates](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#update-an-existing-installation) with automatic backup and rollback
 - [Health checks](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#check-an-installation) for the Panel, Wings, HTTPS, and SFTP
 
@@ -58,6 +60,7 @@ For more advanced setups, see the [wiki](https://github.com/LapisDevelop/Calagop
 | [Server resources](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) | Memory and disk limits, swap, game server ports, and the SFTP port |
 | [Eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) | Egg collections, and installing eggs |
 | [Panel settings](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) | Outgoing mail, and two-factor authentication |
+| [Backups](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups) | Storage for game server backups, and backing up or restoring the Panel |
 | [Update and maintain](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) | Update, check, resume, or switch to Heavy |
 | [Planned improvements](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Planned-improvements) | What is done and what may come next |
 

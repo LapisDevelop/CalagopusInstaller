@@ -73,8 +73,21 @@ SMTP_SECURITY=""
 SMTP_USERNAME=""
 SMTP_PASSWORD="${CALAGOPUS_SMTP_PASSWORD:-}"
 SMTP_FROM=""
+# Where game server backups go: "local" or "s3". The secret key is never saved.
+BACKUP_STORAGE=""
+S3_ENDPOINT=""
+S3_REGION=""
+S3_BUCKET=""
+S3_ACCESS_KEY=""
+S3_SECRET_KEY="${CALAGOPUS_S3_SECRET_KEY:-}"
 # "yes" if administrators must use two-factor authentication.
 REQUIRE_2FA=""
+# How often to back up the Panel: 1h to 12h, daily, weekly, monthly or off. Then how many to keep.
+BACKUP_SCHEDULE=""
+BACKUP_KEEP=""
+BACKUP=false
+RESTORE_FILE=""
+ASSUME_YES=false
 # Egg collections to add to the Panel ("none" to skip) and eggs to install from them.
 EGG_REPOS=""
 EGGS=""
@@ -217,6 +230,8 @@ Usage:
   sudo bash install.sh --switch-to-heavy
   sudo bash install.sh --update
   sudo bash install.sh --check
+  sudo bash install.sh --backup
+  sudo bash install.sh --restore FILE
   sudo bash install.sh --pair
 
 Options:
@@ -255,7 +270,17 @@ Options:
   --smtp-security TYPE    starttls, tls or none (default: tls on port 465, else starttls)
   --smtp-username USER    Username for the mail server
   --smtp-from EMAIL       Address the emails come from (default: the username)
+  --s3-endpoint URL       Store game server backups in S3 storage instead of on the server
+  --s3-region REGION      Region of the S3 storage (default: taken from the endpoint)
+  --s3-bucket NAME        Bucket for the backups
+  --s3-access-key KEY     Access key of the S3 storage
   --require-2fa           Administrators must use two-factor authentication
+  --backup-every TIME     Back up the Panel every 1h, 2h, 3h, 4h, 6h, 8h or 12h, or daily, weekly,
+                          monthly or off; used alone, it changes this for an installed Panel
+  --backup-keep N         Keep the newest N of these backups (default: 7)
+  --backup                Back up an installed Panel now, without stopping it
+  --restore FILE          Replace the Panel's data with a backup made by this installer
+  --yes                   Do not ask before --restore replaces the data
   --swap-size N           Set the server's swap to N GiB; 0 turns it off
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
@@ -263,6 +288,7 @@ Options:
 For unattended setup, set the CALAGOPUS_ADMIN_PASSWORD environment variable.
 For unattended pairing, set the CALAGOPUS_PANEL_API_KEY environment variable.
 For a mail server with a password, set the CALAGOPUS_SMTP_PASSWORD environment variable.
+For S3 storage, set the CALAGOPUS_S3_SECRET_KEY environment variable.
 They are never saved by the installer.
 EOF
 }
@@ -384,7 +410,43 @@ parse_options() {
                 SMTP_FROM=$(normalize_admin_email "$2")
                 valid_admin_email "$SMTP_FROM" || die "invalid sender address: $2"
                 shift 2 ;;
+            --s3-endpoint)
+                (($# >= 2)) || die "--s3-endpoint requires a URL"
+                S3_ENDPOINT=$(normalize_s3_endpoint "$2")
+                valid_panel_url "$S3_ENDPOINT" || die "invalid S3 endpoint: $2 (leave out the bucket and any path)"
+                BACKUP_STORAGE="s3"; shift 2 ;;
+            --s3-region)
+                (($# >= 2)) || die "--s3-region requires a region"
+                S3_REGION=$(clean_input "$2")
+                valid_s3_region "$S3_REGION" || die "invalid S3 region: $2"
+                shift 2 ;;
+            --s3-bucket)
+                (($# >= 2)) || die "--s3-bucket requires a name"
+                S3_BUCKET=$(clean_input "$2")
+                valid_s3_bucket "$S3_BUCKET" || die "invalid S3 bucket: $2"
+                shift 2 ;;
+            --s3-access-key)
+                (($# >= 2)) || die "--s3-access-key requires a key"
+                S3_ACCESS_KEY=$(clean_input "$2")
+                valid_s3_key "$S3_ACCESS_KEY" || die "invalid S3 access key"
+                shift 2 ;;
             --require-2fa) REQUIRE_2FA="yes"; shift ;;
+            --backup-every)
+                (($# >= 2)) || die "--backup-every requires a time"
+                BACKUP_SCHEDULE=$(normalize_backup_schedule "$2")
+                valid_backup_schedule "$BACKUP_SCHEDULE" \
+                    || die "--backup-every must be 1h, 2h, 3h, 4h, 6h, 8h, 12h, daily, weekly, monthly or off"
+                shift 2 ;;
+            --backup-keep)
+                (($# >= 2)) || die "--backup-keep requires a number"
+                BACKUP_KEEP=$(clean_input "$2")
+                valid_backup_keep "$BACKUP_KEEP" || die "--backup-keep must be a number from 1 to 1000"
+                shift 2 ;;
+            --backup) BACKUP=true; shift ;;
+            --restore)
+                (($# >= 2)) && [[ -n $2 ]] || die "--restore requires a backup file"
+                RESTORE_FILE=$2; shift 2 ;;
+            --yes) ASSUME_YES=true; shift ;;
             --egg-repos)
                 (($# >= 2)) || die "--egg-repos requires a collection"
                 EGG_REPOS=$(normalize_egg_repos "$2")
@@ -407,6 +469,26 @@ parse_options() {
     done
     # Checked last, because --sftp-port may come after --game-ports.
     [[ -z $GAME_PORTS ]] || valid_game_ports "$GAME_PORTS" || die "--game-ports must be $(game_ports_rule)"
+    check_backup_options
+}
+
+check_backup_options() {
+    local other=false
+    if $UPDATE || $CHECK_ONLY || $FINISH_ONLY || $PAIR_ONLY || $SWITCH_TO_HEAVY; then other=true; fi
+    if $BACKUP || [[ -n $RESTORE_FILE ]]; then
+        if $other || { $BACKUP && [[ -n $RESTORE_FILE ]]; }; then
+            die "--backup and --restore cannot be combined with each other, --update, --check, --finish, --pair or --switch-to-heavy"
+        fi
+        [[ $DEPLOYMENT_MODE != "wings" ]] || die "--backup and --restore apply only to Panel and AIO installations"
+    fi
+    if [[ -n $BACKUP_SCHEDULE$BACKUP_KEEP ]]; then
+        if $BACKUP || $CHECK_ONLY || $PAIR_ONLY || $SWITCH_TO_HEAVY || [[ -n $RESTORE_FILE ]]; then
+            die "--backup-every and --backup-keep can only be combined with a new installation, --update or --finish"
+        fi
+        [[ $DEPLOYMENT_MODE != "wings" ]] || die "--backup-every and --backup-keep apply only to Panel and AIO installations"
+        [[ $BACKUP_SCHEDULE != "off" || -z $BACKUP_KEEP ]] || die "--backup-keep cannot be used with --backup-every off"
+    fi
+    ! $ASSUME_YES || [[ -n $RESTORE_FILE ]] || die "--yes applies only to --restore"
 }
 
 # ------------------------------------------------------------------------------
@@ -722,6 +804,70 @@ valid_smtp_username() {
     [[ $1 != *$'\n'* && ${#1} -ge 1 && ${#1} -le 255 ]]
 }
 
+normalize_backup_schedule() {
+    local value
+    value=$(clean_input "$1")
+    value=${value,,}
+    value=${value// /}
+    value=${value#every}
+    case "$value" in
+        hourly|hour|60m) value="1h" ;;
+        24h|1d|day) value="daily" ;;
+        168h|7d|1w|week) value="weekly" ;;
+        month) value="monthly" ;;
+        never|none|no|0) value="off" ;;
+    esac
+    printf '%s' "$value" | sed -E 's/^([0-9]+)hours?$/\1h/'
+}
+
+valid_backup_schedule() {
+    [[ $1 =~ ^((1|2|3|4|6|8|12)h|daily|weekly|monthly|off)$ ]]
+}
+
+valid_backup_keep() {
+    [[ $1 =~ ^[1-9][0-9]{0,3}$ ]] && (($1 <= 1000))
+}
+
+backup_schedule_text() {
+    case "$1" in
+        1h) printf 'every hour' ;;
+        *h) printf 'every %s hours' "${1%h}" ;;
+        daily) printf 'every day' ;;
+        weekly) printf 'every week' ;;
+        monthly) printf 'every month' ;;
+    esac
+}
+
+backup_schedule_minutes() {
+    case "$1" in
+        *h) printf '%s' $((${1%h} * 60)) ;;
+        daily) printf '1440' ;;
+        weekly) printf '10080' ;;
+        monthly) printf '44640' ;;
+    esac
+}
+
+# Print nothing if the address contains a path or a bucket.
+normalize_s3_endpoint() {
+    local value
+    value=$(clean_input "$1")
+    while [[ $value == */ ]]; do value=${value%/}; done
+    [[ ${value#*://} == *[/?#]* ]] || normalize_panel_url "$value"
+}
+
+valid_s3_region() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ ]]
+}
+
+valid_s3_bucket() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{1,61}[A-Za-z0-9]$ ]]
+}
+
+# Also used for the secret key.
+valid_s3_key() {
+    [[ ${#1} -le 255 && $1 =~ ^[[:graph:]]+$ ]]
+}
+
 # In the order of the numbers in the question.
 readonly EGG_COLLECTIONS="games applications generic pelican-minecraft pelican-games-steamcmd pelican-games-standalone pelican-voice pelican-chatbots pelican-database pelican-software pelican-generic pelican-monitoring pelican-storage"
 readonly EGG_REPOS_RULE="all, none, https addresses of Git repositories, or any of: ${EGG_COLLECTIONS// /, }"
@@ -856,6 +1002,7 @@ EOF
         [[ -z $EGG_REPOS && -z $EGGS ]] || die "--egg-repos and --eggs apply only to Panel and AIO installations"
         [[ -z $SMTP_HOST$SMTP_PORT$SMTP_SECURITY$SMTP_USERNAME$SMTP_FROM && -z $REQUIRE_2FA ]] \
             || die "the --smtp options and --require-2fa apply only to Panel and AIO installations"
+        [[ -z $BACKUP_SCHEDULE$BACKUP_KEEP ]] || die "--backup-every and --backup-keep apply only to Panel and AIO installations"
         [[ $ACCESS_MODE != "ip" ]] || die "--no-domain applies only to Panel and AIO; use --wings-proxy-mode when Wings has no domain"
 
         if [[ -n $DOMAIN ]]; then
@@ -890,6 +1037,8 @@ EOF
             || die "--memory-percent and --disk-percent do not apply to Panel only, because it has no node"
         [[ $DEPLOYMENT_MODE == "aio" || ( -z $GAME_PORTS && -z $GAME_ADDRESS ) ]] \
             || die "--game-ports and --game-address do not apply to Panel only, because it has no node"
+        [[ $DEPLOYMENT_MODE == "aio" || -z $BACKUP_STORAGE$S3_REGION$S3_BUCKET$S3_ACCESS_KEY ]] \
+            || die "the --s3 options do not apply to Panel only, because it has no node"
         [[ $DEPLOYMENT_MODE == "aio" || -z $SFTP_PORT ]] \
             || die "--sftp-port does not apply to Panel only, because it has no SFTP"
     fi
@@ -1144,7 +1293,7 @@ prompt_pairing_inputs() {
         if ! $PAIR_ONLY; then
             if ! $ASKED_INTERACTIVELY || ! has_terminal; then
                 [[ -z $NODE_NAME && -z $NODE_LOCATION && -z $PANEL_API_KEY && -z $MEMORY_PERCENT && -z $DISK_PERCENT \
-                    && -z $GAME_PORTS && -z $GAME_ADDRESS ]] || die "to pair this node, also provide --panel-url"
+                    && -z $GAME_PORTS && -z $GAME_ADDRESS && -z $BACKUP_STORAGE$S3_REGION$S3_BUCKET$S3_ACCESS_KEY ]] || die "to pair this node, also provide --panel-url"
                 return 0
             fi
             [[ ${PREVIOUS[pair]:-} == "no" ]] && default="no"
@@ -1178,6 +1327,7 @@ prompt_pairing_inputs() {
     prompt_node_details || die "cannot pair with the Panel; fix the problem above and try again"
     prompt_node_limits
     prompt_game_ports
+    prompt_backup_storage
 }
 
 total_memory_mib() { awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo; }
@@ -1353,6 +1503,175 @@ EOF
     done
 }
 
+# Guess the region from the address, e.g., s3.eu-central-1.amazonaws.com.
+default_s3_region() {
+    case "$1" in
+        *.r2.cloudflarestorage.com) printf 'auto' ;;
+        *://s3.*.amazonaws.com|*://s3.*.backblazeb2.com|*://s3.*.wasabisys.com)
+            sed -E 's#^.*://s3\.([^.]+)\..*#\1#' <<< "$1" | tr -d '\n' ;;
+        *) printf 'us-east-1' ;;
+    esac
+}
+
+hex_sha256() { sha256sum | cut -d ' ' -f 1; }
+
+# hmac_sha256 HEX_KEY TEXT: this keeps the key out of the process list.
+hmac_sha256() {
+    local key=$1 inner="" outer="" i byte
+    while ((${#key} < 128)); do key+="00"; done
+    for ((i = 0; i < 128; i += 2)); do
+        byte=$((16#${key:i:2}))
+        printf -v inner '%s\\x%02x' "$inner" $((byte ^ 0x36))
+        printf -v outer '%s\\x%02x' "$outer" $((byte ^ 0x5c))
+    done
+    inner=$({ printf '%b' "$inner"; printf '%s' "$2"; } | hex_sha256)
+    { printf '%b' "$outer"; printf '%b' "$(sed 's/../\\x&/g' <<< "$inner")"; } | hex_sha256
+}
+
+# s3_request METHOD: send or delete a small test file, and print the answer and the HTTP status.
+s3_request() {
+    local method=$1 host=${S3_ENDPOINT#*://} path="/${S3_BUCKET}/calagopus-installer-test" body="" time hash scope key part request
+    [[ $method != "PUT" ]] || body="test"
+    time=$(date -u +%Y%m%dT%H%M%SZ)
+    hash=$(printf '%s' "$body" | hex_sha256)
+    scope="${time%T*}/${S3_REGION}/s3/aws4_request"
+    # curl leaves the usual port out of the Host header.
+    [[ $S3_ENDPOINT != https://*:443 ]] || host=${host%:443}
+    [[ $S3_ENDPOINT != http://*:80 ]] || host=${host%:80}
+    request=$(printf '%s\n%s\n\nhost:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n\nhost;x-amz-content-sha256;x-amz-date\n%s' \
+        "$method" "$path" "$host" "$hash" "$time" "$hash")
+    key=$(printf 'AWS4%s' "$S3_SECRET_KEY" | od -An -v -tx1 | tr -d ' \n')
+    # A key over 64 bytes is hashed first.
+    ((${#key} <= 128)) || key=$(printf 'AWS4%s' "$S3_SECRET_KEY" | hex_sha256)
+    for part in "${time%T*}" "$S3_REGION" s3 aws4_request \
+        "$(printf 'AWS4-HMAC-SHA256\n%s\n%s\n%s' "$time" "$scope" "$(printf '%s' "$request" | hex_sha256)")"; do
+        key=$(hmac_sha256 "$key" "$part")
+    done
+    curl -sS --connect-timeout 10 --max-time 20 -X "$method" -w '\n%{http_code}' \
+        -H "x-amz-date: $time" -H "x-amz-content-sha256: $hash" \
+        -H "Authorization: AWS4-HMAC-SHA256 Credential=${S3_ACCESS_KEY}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${key}" \
+        ${body:+--data-binary "$body"} "${S3_ENDPOINT}${path}" 2>&1
+}
+
+# Write and delete a test file, and print the problem, if any.
+s3_problem() {
+    local answer code
+    if ! answer=$(s3_request PUT); then
+        answer=${answer%$'\n'000}
+        printf 'could not connect to %s (%s)' "$S3_ENDPOINT" "${answer//$'\n'/ }"
+        return 0
+    fi
+    if [[ $answer == *$'\n'2?? ]]; then
+        answer=$(s3_request DELETE) || true
+        [[ $answer == *$'\n'2?? ]] || printf 'the key can store files, but not delete them'
+        return 0
+    fi
+    code=$(sed -n 's/.*<Code>\([^<]*\)<.*/\1/p' <<< "$answer" | head -n 1)
+    case "$code" in
+        NoSuchBucket) printf 'there is no bucket named %s' "$S3_BUCKET" ;;
+        InvalidAccessKeyId|SignatureDoesNotMatch) printf 'the storage refused the access key or secret key' ;;
+        AccessDenied) printf 'the storage refused the keys, or they may not write to this bucket' ;;
+        AuthorizationHeaderMalformed) printf 'the region %s is wrong' "$S3_REGION" ;;
+        *) printf 'the storage answered with HTTP %s %s' "${answer##*$'\n'}" "$code" ;;
+    esac
+}
+
+prompt_backup_storage() {
+    local answer default=1 problem
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        if [[ $BACKUP_STORAGE != "s3" ]]; then
+            [[ -z $S3_REGION$S3_BUCKET$S3_ACCESS_KEY ]] || die "the --s3 options also need --s3-endpoint"
+            return 0
+        fi
+        [[ -n $S3_BUCKET && -n $S3_ACCESS_KEY ]] || die "--s3-endpoint also needs --s3-bucket and --s3-access-key"
+        ! has_terminal || ask_s3_secret_key
+        [[ -n $S3_SECRET_KEY ]] || die "set CALAGOPUS_S3_SECRET_KEY for the S3 storage"
+        valid_s3_key "$S3_SECRET_KEY" || die "CALAGOPUS_S3_SECRET_KEY is not a valid secret key"
+        S3_REGION=${S3_REGION:-$(default_s3_region "$S3_ENDPOINT")}
+        command -v curl >/dev/null || return 0
+        problem=$(s3_problem)
+        [[ -z $problem ]] || warn "The backup storage may not work: $problem"
+        return 0
+    fi
+    while true; do
+        if [[ -z $BACKUP_STORAGE ]]; then
+            [[ ${PREVIOUS[backup_storage]:-} != "s3" ]] || default=2
+            printf 'Where should backups of game servers be stored?\n  1) On this server\n  2) S3 storage (AWS, Cloudflare R2, Backblaze B2...)\n'
+            while true; do
+                read_terminal -r -p "Selection [$default]: " answer
+                answer=$(clean_input "$answer")
+                answer=${answer%[.)]}
+                case "${answer:-$default}" in
+                    1) BACKUP_STORAGE="local"; break ;;
+                    2) BACKUP_STORAGE="s3"; break ;;
+                    *) warn "Choose 1 or 2." ;;
+                esac
+            done
+        fi
+        [[ $BACKUP_STORAGE == "s3" ]] || return 0
+        while [[ -z $S3_ENDPOINT ]]; do
+            read_terminal -r -p "S3 endpoint, e.g., https://s3.eu-central-1.amazonaws.com${PREVIOUS[s3_endpoint]:+ [${PREVIOUS[s3_endpoint]}]}: " answer
+            S3_ENDPOINT=$(normalize_s3_endpoint "${answer:-${PREVIOUS[s3_endpoint]:-}}")
+            valid_panel_url "$S3_ENDPOINT" && break
+            warn "Enter the address your storage provider shows as the S3 endpoint, without the bucket or a path."
+            S3_ENDPOINT=""
+        done
+        ask_s3 S3_REGION "Region" valid_s3_region "$([[ $S3_ENDPOINT == "${PREVIOUS[s3_endpoint]:-}" ]] \
+            && printf '%s' "${PREVIOUS[s3_region]:-}" || default_s3_region "$S3_ENDPOINT")"
+        ask_s3 S3_BUCKET "Bucket" valid_s3_bucket "${PREVIOUS[s3_bucket]:-}"
+        ask_s3 S3_ACCESS_KEY "Access key" valid_s3_key "${PREVIOUS[s3_access_key]:-}"
+        ask_s3_secret_key
+        command -v curl >/dev/null || return 0
+        info "Checking the backup storage"
+        problem=$(s3_problem)
+        if [[ -z $problem ]]; then
+            success "The backup storage works"
+            return 0
+        fi
+        warn "The backup storage may not work: $problem"
+        confirm_default_yes "Change the backup storage?" || return 0
+        remember_backup_storage
+    done
+}
+
+# ask_s3 VARIABLE NAME CHECK DEFAULT
+ask_s3() {
+    local answer=${!1}
+    while [[ -z $answer ]]; do
+        read_terminal -r -p "$2${4:+ [$4]}: " answer
+        answer=$(clean_input "$answer")
+        answer=${answer:-$4}
+        "$3" "$answer" && break
+        warn "That is not valid; copy it from your storage provider."
+        answer=""
+    done
+    printf -v "$1" '%s' "$answer"
+}
+
+ask_s3_secret_key() {
+    while [[ -z $S3_SECRET_KEY ]]; do
+        read_password_masked "Secret key${PREVIOUS[s3_secret_key]:+ (press Enter to keep the current one)}: " S3_SECRET_KEY
+        S3_SECRET_KEY=$(clean_input "$S3_SECRET_KEY")
+        S3_SECRET_KEY=${S3_SECRET_KEY:-${PREVIOUS[s3_secret_key]:-}}
+        valid_s3_key "$S3_SECRET_KEY" && break
+        warn "That is not valid; copy it from your storage provider."
+        S3_SECRET_KEY=""
+    done
+}
+
+# Keep the backup storage answers as defaults and ask again.
+remember_backup_storage() {
+    if [[ -n $BACKUP_STORAGE ]]; then PREVIOUS[backup_storage]=$BACKUP_STORAGE; fi
+    if [[ $BACKUP_STORAGE == "s3" ]]; then
+        PREVIOUS[s3_endpoint]=$S3_ENDPOINT
+        PREVIOUS[s3_region]=$S3_REGION
+        PREVIOUS[s3_bucket]=$S3_BUCKET
+        PREVIOUS[s3_access_key]=$S3_ACCESS_KEY
+        PREVIOUS[s3_secret_key]=$S3_SECRET_KEY
+    fi
+    BACKUP_STORAGE="" S3_ENDPOINT="" S3_REGION="" S3_BUCKET="" S3_ACCESS_KEY="" S3_SECRET_KEY=""
+}
+
 default_smtp_security() {
     [[ $1 == 465 ]] && printf 'tls' || printf 'starttls'
 }
@@ -1409,6 +1728,7 @@ prompt_mail() {
             [[ -z $SMTP_PORT$SMTP_SECURITY$SMTP_USERNAME$SMTP_FROM ]] || die "the --smtp options also need --smtp-host"
             return 0
         fi
+        [[ -z $SMTP_USERNAME ]] || ! has_terminal || ask_smtp_password
         [[ -z $SMTP_USERNAME || -n $SMTP_PASSWORD ]] || die "set CALAGOPUS_SMTP_PASSWORD for the mail server"
         finish_smtp_settings
         command -v curl >/dev/null || return 0
@@ -1518,6 +1838,56 @@ prompt_two_factor() {
     fi
 }
 
+prompt_backup_schedule() {
+    local answer default
+    local -a schedules=("" 1h 6h 12h daily weekly monthly off)
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        [[ -z $BACKUP_KEEP || -n $BACKUP_SCHEDULE ]] || die "--backup-keep also needs --backup-every"
+        [[ -z $BACKUP_SCHEDULE ]] || BACKUP_KEEP=${BACKUP_KEEP:-7}
+        return 0
+    fi
+    if [[ -z $BACKUP_SCHEDULE ]]; then
+        default=4
+        for answer in "${!schedules[@]}"; do
+            [[ -z ${PREVIOUS[backup_schedule]:-} || ${schedules[answer]} != "${PREVIOUS[backup_schedule]}" ]] || default=$answer
+        done
+        # A typed time, such as 8h, has no number in the list.
+        if [[ -n ${PREVIOUS[backup_schedule]:-} && ${schedules[default]} != "${PREVIOUS[backup_schedule]}" ]]; then
+            default=${PREVIOUS[backup_schedule]}
+        fi
+        cat <<'EOF'
+How often should the Panel be backed up?
+  1) Every hour      2) Every 6 hours   3) Every 12 hours
+  4) Every day       5) Every week      6) Every month
+  7) Never
+You can also type 2h, 3h, 4h or 8h.
+EOF
+        while true; do
+            read_terminal -r -p "Selection [$default]: " answer
+            answer=$(clean_input "$answer")
+            answer=${answer%[.)]}
+            answer=${answer:-$default}
+            [[ ! $answer =~ ^[1-7]$ ]] || answer=${schedules[answer]}
+            BACKUP_SCHEDULE=$(normalize_backup_schedule "$answer")
+            valid_backup_schedule "$BACKUP_SCHEDULE" && break
+            warn "Choose a number from the list, or type 2h, 3h, 4h or 8h."
+        done
+    fi
+    if [[ $BACKUP_SCHEDULE == "off" ]]; then
+        BACKUP_KEEP=""
+        return 0
+    fi
+    default=${PREVIOUS[backup_keep]:-7}
+    while [[ -z $BACKUP_KEEP ]]; do
+        read_terminal -r -p "How many of these backups to keep, before the oldest is deleted [$default]: " answer
+        answer=$(clean_input "$answer")
+        BACKUP_KEEP=${answer:-$default}
+        valid_backup_keep "$BACKUP_KEEP" && break
+        warn "Enter a number from 1 to 1000."
+        BACKUP_KEEP=""
+    done
+}
+
 # The Panel's request for creating the game ports.
 game_ports_json() {
     jq -n --arg ports "$GAME_PORTS" --arg address "${GAME_ADDRESS:-$PUBLIC_IP}" \
@@ -1550,6 +1920,8 @@ write_config() {
             printf 'EGG_REPOS=%q\n' "$EGG_REPOS"
             printf 'EGGS=%q\n' "$EGGS"
             printf 'REQUIRE_2FA=%q\n' "$REQUIRE_2FA"
+            printf 'BACKUP_SCHEDULE=%q\n' "$BACKUP_SCHEDULE"
+            printf 'BACKUP_KEEP=%q\n' "$BACKUP_KEEP"
             if [[ -n $SMTP_HOST && $SMTP_HOST != "none" ]]; then
                 printf 'SMTP_HOST=%q\n' "$SMTP_HOST"
                 printf 'SMTP_PORT=%q\n' "$SMTP_PORT"
@@ -1569,12 +1941,25 @@ write_config() {
             printf 'MEMORY_PERCENT=%q\n' "$MEMORY_PERCENT"
             printf 'DISK_PERCENT=%q\n' "$DISK_PERCENT"
         fi
+        if [[ $BACKUP_STORAGE == "s3" ]]; then
+            printf 'BACKUP_STORAGE=s3\n'
+            printf 'S3_ENDPOINT=%q\n' "$S3_ENDPOINT"
+            printf 'S3_REGION=%q\n' "$S3_REGION"
+            printf 'S3_BUCKET=%q\n' "$S3_BUCKET"
+            printf 'S3_ACCESS_KEY=%q\n' "$S3_ACCESS_KEY"
+        fi
         if [[ -n $GAME_PORTS ]]; then
             printf 'GAME_PORTS=%q\n' "$GAME_PORTS"
             printf 'GAME_ADDRESS=%q\n' "$GAME_ADDRESS"
         fi
     } > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
+}
+
+# Change one saved setting.
+save_setting() {
+    sed -i "/^$1=/d" "$CONFIG_FILE"
+    printf '%s=%q\n' "$1" "$2" >> "$CONFIG_FILE"
 }
 
 load_config() {
@@ -1586,8 +1971,12 @@ load_config() {
     local new_egg_repos=$EGG_REPOS new_eggs=$EGGS new_sftp_port=$SFTP_PORT new_require_2fa=$REQUIRE_2FA
     local new_smtp_host=$SMTP_HOST new_smtp_port=$SMTP_PORT new_smtp_security=$SMTP_SECURITY
     local new_smtp_username=$SMTP_USERNAME new_smtp_from=$SMTP_FROM
+    local new_backup_storage=$BACKUP_STORAGE new_s3_endpoint=$S3_ENDPOINT new_s3_region=$S3_REGION
+    local new_s3_bucket=$S3_BUCKET new_s3_access_key=$S3_ACCESS_KEY
+    local new_backup_schedule=$BACKUP_SCHEDULE new_backup_keep=$BACKUP_KEEP
     # These can be missing from the file.
-    SFTP_PORT="" REQUIRE_2FA="" SMTP_HOST="" SMTP_PORT="" SMTP_SECURITY="" SMTP_USERNAME="" SMTP_FROM=""
+    SFTP_PORT="" REQUIRE_2FA="" BACKUP_SCHEDULE="" BACKUP_KEEP="" SMTP_HOST="" SMTP_PORT="" SMTP_SECURITY="" SMTP_USERNAME="" SMTP_FROM=""
+    BACKUP_STORAGE="" S3_ENDPOINT="" S3_REGION="" S3_BUCKET="" S3_ACCESS_KEY=""
     # Values are validated before this root-only file is written.
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
@@ -1600,6 +1989,8 @@ load_config() {
     GAME_ADDRESS=${new_game_address:-$GAME_ADDRESS}
     EGG_REPOS=${new_egg_repos:-$EGG_REPOS}
     EGGS=${new_eggs:-$EGGS}
+    BACKUP_SCHEDULE=${new_backup_schedule:-$BACKUP_SCHEDULE}
+    BACKUP_KEEP=${new_backup_keep:-${BACKUP_KEEP:-7}}
     if [[ $(cat "$STATE_FILE" 2>/dev/null || true) == @(admin-created|published) ]]; then
         [[ -z $new_require_2fa$new_smtp_host$new_smtp_port$new_smtp_security$new_smtp_username$new_smtp_from ]] \
             || warn "The Panel is already set up; change mail and two-factor authentication there under Admin > Settings"
@@ -1614,6 +2005,26 @@ load_config() {
         SMTP_FROM=${new_smtp_from:-$SMTP_FROM}
     fi
     DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-aio}
+    if [[ -n $new_backup_schedule$new_backup_keep ]]; then
+        [[ $DEPLOYMENT_MODE != "wings" ]] || die "--backup-every and --backup-keep apply only to Panel and AIO installations"
+        [[ -z $new_backup_keep || $BACKUP_SCHEDULE != @(|off) ]] || die "--backup-keep also needs --backup-every"
+    fi
+    if [[ -z $new_backup_storage$new_s3_region$new_s3_bucket$new_s3_access_key ]]; then
+        :
+    elif [[ $DEPLOYMENT_MODE != "wings" && $(cat "$STATE_FILE" 2>/dev/null || true) == @(admin-created|published) ]]; then
+        warn "The Panel is already set up; change the backup storage there under Admin > Backup Configurations"
+    else
+        # The saved region belongs to the saved endpoint.
+        [[ -z $new_s3_endpoint || $new_s3_endpoint == "$S3_ENDPOINT" ]] || S3_REGION=""
+        BACKUP_STORAGE=${new_backup_storage:-$BACKUP_STORAGE}
+        S3_ENDPOINT=${new_s3_endpoint:-$S3_ENDPOINT}
+        S3_REGION=${new_s3_region:-$S3_REGION}
+        S3_BUCKET=${new_s3_bucket:-$S3_BUCKET}
+        S3_ACCESS_KEY=${new_s3_access_key:-$S3_ACCESS_KEY}
+        [[ $BACKUP_STORAGE == "s3" && -n $S3_BUCKET && -n $S3_ACCESS_KEY ]] \
+            || die "S3 storage needs --s3-endpoint, --s3-bucket and --s3-access-key"
+        S3_REGION=${S3_REGION:-$(default_s3_region "$S3_ENDPOINT")}
+    fi
     IMAGE_VARIANT=${IMAGE_VARIANT:-basic}
     if [[ $DEPLOYMENT_MODE == "wings" && -z $WINGS_ACCESS_MODE ]]; then
         WINGS_ACCESS_MODE="proxy"
@@ -1909,6 +2320,9 @@ confirm_install() {
         if [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]]; then
             limits+=$'\n'"  Game ports:   ${GAME_PORTS} on ${GAME_ADDRESS:-$PUBLIC_IP}"
         fi
+        if [[ $BACKUP_STORAGE == "s3" ]]; then
+            limits+=$'\n'"  Game backups: ${S3_BUCKET} on ${S3_ENDPOINT#*://}"
+        fi
     fi
     if [[ -n $EGG_REPOS && $EGG_REPOS != "none" ]]; then
         limits+=$'\n'"  Eggs:         ${EGG_REPOS//,/, } (install: ${EGGS:-none})"
@@ -1922,6 +2336,9 @@ confirm_install() {
         fi
         if [[ $REQUIRE_2FA == "yes" ]]; then
             limits+=$'\n'"  Admin 2FA:    required"
+        fi
+        if [[ $BACKUP_SCHEDULE != @(|off) ]]; then
+            limits+=$'\n'"  Panel backup: $(backup_schedule_text "$BACKUP_SCHEDULE"), keeping the newest $BACKUP_KEEP"
         fi
     fi
     case "$DEPLOYMENT_MODE" in
@@ -1987,8 +2404,11 @@ start_editing() {
     EGG_REPOS="" EGGS=""
     if [[ -n $SFTP_PORT ]]; then PREVIOUS[sftp_port]=$SFTP_PORT; fi
     if [[ -n $REQUIRE_2FA ]]; then PREVIOUS[require_2fa]=$REQUIRE_2FA; fi
-    SFTP_PORT="" REQUIRE_2FA=""
+    if [[ -n $BACKUP_SCHEDULE ]]; then PREVIOUS[backup_schedule]=$BACKUP_SCHEDULE; fi
+    if [[ -n $BACKUP_KEEP ]]; then PREVIOUS[backup_keep]=$BACKUP_KEEP; fi
+    SFTP_PORT="" REQUIRE_2FA="" BACKUP_SCHEDULE="" BACKUP_KEEP=""
     remember_smtp
+    remember_backup_storage
     PREVIOUS[swap_size]=$SWAP_SIZE
     SWAP_SIZE=""
     # Answers that do not apply to the chosen mode are kept from earlier rounds.
@@ -2357,6 +2777,9 @@ set_up_integrated_node() {
     else
         warn "Could not set the memory, disk, SFTP address and port; set them in the Panel under Admin > Nodes"
     fi
+    if [[ $BACKUP_STORAGE == "s3" && -n $uuid ]]; then
+        PANEL_URL="http://127.0.0.1:8000" PANEL_COOKIES=$cookie_jar set_up_backup_storage "$uuid"
+    fi
     [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || return 0
     if [[ -n $uuid ]] && game_ports_json | curl -fsS --max-time 30 -o /dev/null -b "$cookie_jar" \
         -H 'Content-Type: application/json' --data-binary @- "${api}/${uuid}/allocations"; then
@@ -2585,6 +3008,7 @@ bootstrap_admin() {
         # The password is not saved, so --finish has to ask for it again.
         if [[ -n $SMTP_USERNAME ]] && has_terminal; then ask_smtp_password; fi
     fi
+    if [[ $BACKUP_STORAGE == "s3" ]] && has_terminal; then ask_s3_secret_key; fi
     command -v jq >/dev/null || {
         info "Installing jq for secure administrator bootstrap"
         apt_get update
@@ -2649,7 +3073,7 @@ bootstrap_admin() {
         set_up_mail "$cookie_jar"
         require_two_factor "$cookie_jar"
     fi
-    SMTP_PASSWORD=""
+    SMTP_PASSWORD="" S3_SECRET_KEY=""
 
     status=$(admin_database_status)
     [[ ${status%%|*} == "admin" ]] || die "the initial account was not stored as an administrator"
@@ -3067,6 +3491,22 @@ check_sftp_address() {
     warn "The Panel shows localhost as the SFTP address; set the node's SFTP host to ${GAME_ADDRESS:-$PUBLIC_IP} under Admin > Nodes"
 }
 
+# backup.sh counts too, because its date shows when the schedule was set.
+check_backup_schedule() {
+    local limit
+    [[ $BACKUP_SCHEDULE != @(|off) ]] || return 0
+    # Allow one missed backup.
+    limit=$(($(backup_schedule_minutes "$BACKUP_SCHEDULE") * 2 + 60))
+    if ! systemctl is-active --quiet calagopus-backup.timer; then
+        warn "The Panel should be backed up $(backup_schedule_text "$BACKUP_SCHEDULE"), but the timer is not running; run the installer with --backup-every $BACKUP_SCHEDULE to fix this"
+    elif [[ -z $(find "$INSTALL_DIR/backup.sh" "$INSTALL_DIR/backups" -maxdepth 1 -mmin "-$limit" \
+        \( -name backup.sh -o -name 'scheduled-*.tar.gz' -o -name 'panel-*.tar.gz' \) 2>/dev/null) ]]; then
+        warn "The Panel should be backed up $(backup_schedule_text "$BACKUP_SCHEDULE"), but the newest backup is older; see: journalctl -u calagopus-backup --no-pager -n 20"
+    else
+        success "The Panel is backed up $(backup_schedule_text "$BACKUP_SCHEDULE")"
+    fi
+}
+
 check_wings() {
     local attempts=$1 panel_address
     if wings_responds "$attempts"; then
@@ -3106,6 +3546,7 @@ run_checks() {
             check_sftp "$attempts"
             check_sftp_address
         fi
+        check_backup_schedule
     fi
     if ((FAILED_CHECKS > 0)); then
         warn "Checks failed: $FAILED_CHECKS"
@@ -3125,6 +3566,9 @@ run_post_install_checks() {
 
 PANEL_STATUS=""
 PANEL_RESPONSE=""
+# Set these to log in with cookies instead of an API key, or to wait longer.
+PANEL_COOKIES=""
+PANEL_TIMEOUT=45
 
 # Needed to read the Panel's nodes and locations.
 install_pairing_tools() {
@@ -3138,10 +3582,11 @@ install_pairing_tools() {
 # The key is passed this way to keep it out of the process list.
 panel_api() {
     local method=$1 path=$2 body=${3:-} output
-    local -a options=(-sS --connect-timeout 10 --max-time 45 -X "$method" -w '\n%{http_code}')
+    local -a options=(-sS --connect-timeout 10 --max-time "$PANEL_TIMEOUT" -X "$method" -w '\n%{http_code}')
+    [[ -z $PANEL_COOKIES ]] || options+=(-b "$PANEL_COOKIES")
     [[ -z $body ]] || options+=(-H 'Content-Type: application/json' --data-binary @-)
     if ! output=$(curl "${options[@]}" \
-        --config <(printf 'header = "Authorization: Bearer %s"\n' "$PANEL_API_KEY") \
+        --config <([[ -n $PANEL_COOKIES ]] || printf 'header = "Authorization: Bearer %s"\n' "$PANEL_API_KEY") \
         "${PANEL_URL}${path}" <<< "$body" 2>&1); then
         PANEL_STATUS="000"
         PANEL_RESPONSE=${output%$'\n'000}
@@ -3182,7 +3627,7 @@ ask_panel_api_key() {
         if [[ -z $PANEL_API_KEY ]]; then
             if ! $from_prompt; then
                 info "Create an API key in the Panel under Account > API Keys, with these admin permissions:"
-                printf '    locations.read, locations.create, nodes.read, nodes.create, nodes.update, nodes.reset-token, nodes.allocations\n'
+                printf '    locations.read, locations.create, nodes.read, nodes.create, nodes.update, nodes.reset-token, nodes.allocations, backup-configurations.create\n'
             fi
             from_prompt=true
             read_password_masked "Panel API key${PREVIOUS[panel_api_key]:+ (press Enter to keep the current one)}: " PANEL_API_KEY
@@ -3394,6 +3839,76 @@ create_game_ports() {
     fi
 }
 
+# The Panel's request for the S3 storage. $1 is the node, for a test, or empty.
+s3_json() {
+    printf '%s\0' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" "$S3_BUCKET" "$S3_REGION" "$S3_ENDPOINT" "$1" "$2" \
+        | jq -Rs '
+            split("\u0000") as $value |
+            {backup_disk: "s3", backup_configs: {s3: {
+                access_key: $value[0], secret_key: $value[1], bucket: $value[2], region: $value[3], endpoint: $value[4],
+                path_style: true, compression_type: "gz", part_size: 1073741824
+            }}}
+            + if $value[5] != "" then {node_uuid: $value[5]}
+              else {name: $value[6], description: null, maintenance_enabled: false, shared: false} end
+        '
+}
+
+# use_backup_storage NODE NAME JSON: add a backup configuration to the Panel and use it for the node.
+use_backup_storage() {
+    local uuid
+    if ! panel_api POST /api/admin/backup-configurations "$3"; then
+        # The name may be left over from an earlier installation.
+        [[ $PANEL_STATUS == "409" ]] || return 1
+        panel_api POST /api/admin/backup-configurations \
+            "$(jq --arg name "$2 $(date -u +%Y-%m-%d\ %H:%M:%S)" '.name = $name' <<< "$3")" || return 1
+    fi
+    uuid=$(jq -er '.backup_configuration.uuid' <<< "$PANEL_RESPONSE") || return 1
+    panel_api PATCH "/api/admin/nodes/$1" "$(jq -n --arg uuid "$uuid" '{backup_configuration_uuid: $uuid}')"
+}
+
+# Set where this node's game server backups go. The installation continues if this fails.
+set_up_backup_storage() {
+    local node=$1 current name problem="" deadline=$((SECONDS + 60))
+    if ! panel_api GET "/api/admin/nodes/${node}"; then
+        warn "Could not check the backup storage: $(panel_problem)"
+        return 0
+    fi
+    current=$(jq -c '.node | .backup_configuration // .location.backup_configuration // empty' <<< "$PANEL_RESPONSE") || return 0
+    name=$(jq -r '.node.name[0:200]' <<< "$PANEL_RESPONSE") || return 0
+    if [[ $BACKUP_STORAGE == "s3" && -z $S3_SECRET_KEY ]]; then
+        problem="CALAGOPUS_S3_SECRET_KEY is not set"
+    elif [[ $BACKUP_STORAGE == "s3" ]]; then
+        info "Testing the backup storage"
+        until PANEL_TIMEOUT=150 panel_api POST /api/admin/backup-configurations/test "$(s3_json "$node" "")"; do
+            # In All-in-One, Wings can still be starting.
+            [[ $PANEL_STATUS == 5* ]] && ((SECONDS < deadline)) || break
+            sleep 2
+        done
+        if [[ $PANEL_STATUS != 2* ]]; then
+            problem=$(panel_problem)
+        elif ! jq -e '.successful' <<< "$PANEL_RESPONSE" >/dev/null; then
+            problem=$(jq -r '.error // "the test failed"' <<< "$PANEL_RESPONSE" | tr '\n' ' ' | cut -c 1-300)
+        elif use_backup_storage "$node" "S3 backups of $name" "$(s3_json "" "S3 backups of $name")"; then
+            success "Backups of game servers are stored in $S3_BUCKET on ${S3_ENDPOINT#*://}"
+            return 0
+        else
+            problem=$(panel_problem)
+        fi
+    fi
+    [[ -z $problem ]] || warn "The S3 storage was not set up: $problem"
+    # Without any backup storage, the Panel refuses to make backups.
+    if [[ -z $current ]] && ! use_backup_storage "$node" "Backups of $name" \
+        "$(jq -n --arg name "Backups of $name" '{name: $name, description: null, maintenance_enabled: false, shared: false,
+            backup_disk: "local", backup_configs: {}}')"; then
+        warn "Game servers on this node can't make backups yet: $(panel_problem)"
+        warn "Add a backup configuration in the Panel and choose it in the node's settings"
+    elif [[ -n $problem ]]; then
+        warn "Add it in the Panel under Admin > Backup Configurations, then choose it in the node's settings"
+    elif [[ -z $current ]]; then
+        success "Backups of game servers are stored on this server"
+    fi
+}
+
 # Without Proxy Mode, the Panel shows its own page at the node's address.
 panel_proxy_is_off() {
     local page
@@ -3447,6 +3962,7 @@ pair_node() {
     for ((attempt = 1; attempt <= 15; attempt++)); do
         if [[ -s "${INSTALL_DIR}/config/config.yml" ]] && ! wings_awaits_pairing && wings_responds 1; then
             success "Wings is paired with the Panel"
+            set_up_backup_storage "$uuid"
             return 0
         fi
         sleep 2
@@ -3485,6 +4001,7 @@ pair_after_install() {
         fi
         ask_panel_api_key
     fi
+    if [[ $BACKUP_STORAGE == "s3" ]] && has_terminal; then ask_s3_secret_key; fi
     pair_node || warn "Wings is installed but not paired. Fix the problem above, then run the installer with --pair"
 }
 
@@ -3553,9 +4070,9 @@ backup_before_update() {
     mv "$partial" "$UPDATE_BACKUP"
 }
 
-# Restore into a separate database first, then swap the two.
+# restore_database FILE: restore into a separate database first, then swap the two.
 restore_database() {
-    local attempt
+    local dump=$1 attempt
     compose up -d --pull never db || return 1
     for attempt in {1..30}; do
         compose exec -T db pg_isready -q -U panel -d postgres </dev/null && break
@@ -3563,11 +4080,11 @@ restore_database() {
         sleep 2
     done
     compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 \
-        -c 'DROP DATABASE IF EXISTS panel_restore' -c 'CREATE DATABASE panel_restore' </dev/null \
-        && gzip -dc "${UPDATE_BACKUP}/database.sql.gz" \
+        -c 'SET client_min_messages = warning' -c 'DROP DATABASE IF EXISTS panel_restore' -c 'CREATE DATABASE panel_restore' </dev/null \
+        && gzip -dc "$dump" \
             | compose exec -T db psql -q -U panel -d panel_restore -v ON_ERROR_STOP=1 --single-transaction >/dev/null \
         && compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 \
-            -c 'DROP DATABASE IF EXISTS panel_old' \
+            -c 'SET client_min_messages = warning' -c 'DROP DATABASE IF EXISTS panel_old' \
             -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'panel'" </dev/null >/dev/null \
         && compose exec -T db psql -q -U panel -d postgres -v ON_ERROR_STOP=1 --single-transaction \
             -c 'ALTER DATABASE panel RENAME TO panel_old' -c 'ALTER DATABASE panel_restore RENAME TO panel' </dev/null \
@@ -3584,7 +4101,7 @@ restore_backup() {
         if [[ -f "${UPDATE_BACKUP}/dump.rdb" ]]; then
             cp -p "${UPDATE_BACKUP}/dump.rdb" "${INSTALL_DIR}/cache/" || return 1
         fi
-        restore_database || return 1
+        restore_database "${UPDATE_BACKUP}/database.sql.gz" || return 1
     fi
 }
 
@@ -3696,6 +4213,337 @@ update_installation() {
 }
 
 # ------------------------------------------------------------------------------
+# Backups
+# ------------------------------------------------------------------------------
+
+# Folders replaced by --restore. build/binaries is left out, because the Panel rebuilds it.
+readonly BACKUP_FOLDERS="data build/extensions build/extension-migrations build/translations"
+readonly BACKUP_UNIT="/etc/systemd/system/calagopus-backup"
+RESTORE_WORK=""
+RESTORING_DATABASE=false
+PANEL_WORKED=false
+
+# Create the script used by --backup, --restore and the backup timer.
+write_backup_script() {
+    local script="${INSTALL_DIR}/backup.sh" new="${INSTALL_DIR}/.backup.sh.new"
+    cat > "$new" <<'EOF' || return 1
+#!/usr/bin/env bash
+# Created by the Calagopus installer
+# Usage: backup.sh [panel|before-restore|scheduled KEEP]     Prints the path of the new backup.
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C.UTF-8
+cd "$(dirname "$(readlink -f "$0")")"
+
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+in_container() { docker compose exec -T "$@" < /dev/null; }
+
+kind=${1:-panel}
+keep=${2:-7}
+[[ $kind == @(panel|scheduled|before-restore) ]] || fail "unknown kind of backup: $kind"
+[[ $keep =~ ^[1-9][0-9]*$ ]] || fail "the number of backups to keep is not valid: $keep"
+[[ $EUID -eq 0 ]] || fail "run this script as root"
+install -d -m 700 backups
+exec 9> backups/.lock
+flock -w 3600 9 || fail "another backup or restore is still running"
+# Left behind by an interrupted backup.
+rm -rf -- backups/.partial.*
+work=$(mktemp -d "$PWD/backups/.partial.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' INT TERM HUP
+
+files=(compose.yml .installer.conf)
+for path in .installer-state wings-config.yml data build/extensions build/extension-migrations build/translations; do
+    [[ ! -e $path ]] || files+=("$path")
+done
+system_files=()
+for path in calagopus-wings caddy/Caddyfile; do
+    [[ ! -e /etc/$path ]] || system_files+=("$path")
+done
+# tar fails if no file follows -C.
+((${#system_files[@]} == 0)) || system_files=(-C /etc "${system_files[@]}")
+
+database_size=$(in_container db psql -U panel -d panel -At -c 'SELECT pg_database_size(current_database()) / 1024' | tr -d '\r') \
+    || fail "the database is not running"
+files_size=$( (du -sck -- "${files[@]}" 2>/dev/null || true) | awk 'END {print $1}')
+free=$(df -Pk backups | awk 'NR == 2 {print $4}')
+# Keep 256 MiB free.
+needed=$((database_size + files_size + 262144))
+((free >= needed)) || fail "not enough disk space for a backup: it needs $((needed / 1024)) MiB, but only $((free / 1024)) MiB is free"
+
+created=$(date -u +%Y%m%dT%H%M%SZ)
+version=${PANEL_VERSION:-$(in_container web panel-rs version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n 1 || true)}
+mode=$(sed -n 's/^DEPLOYMENT_MODE=//p' .installer.conf)
+printf 'created=%s\nversion=%s\nmode=%s\ndatabase_size=%s\n' \
+    "$created" "${version:-unknown}" "${mode:-aio}" "$database_size" > "$work/backup.info"
+in_container db pg_dump -U panel panel | gzip > "$work/database.sql.gz" || fail "could not save the database"
+grep -q 'PostgreSQL database dump complete' <<< "$(gzip -dc "$work/database.sql.gz" | tail -n 10)" \
+    || fail "the saved database is not complete"
+
+# Status 1 means that a file changed while it was read, which is fine here.
+status=0
+tar --numeric-owner -czf "$work/backup.tar.gz" -C "$work" backup.info database.sql.gz \
+    -C "$PWD" "${files[@]}" "${system_files[@]}" || status=$?
+((status <= 1)) || fail "could not write the backup"
+if ! gzip -t "$work/backup.tar.gz" || ! tar -tzf "$work/backup.tar.gz" > /dev/null; then
+    fail "the new backup is damaged"
+fi
+sync "$work/backup.tar.gz"
+mv "$work/backup.tar.gz" "backups/${kind}-${created}.tar.gz"
+printf '%s\n' "$PWD/backups/${kind}-${created}.tar.gz"
+
+if [[ $kind == "scheduled" ]]; then
+    find backups -maxdepth 1 -type f -name 'scheduled-????????T??????Z.tar.gz' | sort -r | tail -n "+$((keep + 1))" | xargs -r rm -f --
+fi
+EOF
+    chmod 700 "$new" || return 1
+    # An unchanged script keeps its date, which --check uses.
+    if cmp -s "$new" "$script"; then
+        rm -f "$new"
+    else
+        mv -f "$new" "$script"
+    fi
+}
+
+set_up_backup_schedule() {
+    apply_backup_schedule || warn "Could not set up the scheduled backups; try again with --backup-every $BACKUP_SCHEDULE"
+}
+
+# Turn scheduled backups on or off, as chosen. Changes nothing if they were never chosen.
+apply_backup_schedule() {
+    local calendar=$BACKUP_SCHEDULE delay="30min" timer="${BACKUP_UNIT}.timer" old=""
+    if [[ $BACKUP_SCHEDULE != @(|off) ]]; then
+        if [[ $BACKUP_SCHEDULE == *h ]]; then
+            calendar="*-*-* 00/${BACKUP_SCHEDULE%h}:00:00"
+            delay="5min"
+        fi
+        write_backup_script || return 1
+        cat > "${BACKUP_UNIT}.service" <<EOF || return 1
+[Unit]
+Description=Scheduled backup of the Calagopus Panel
+After=docker.service
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=${INSTALL_DIR}/backup.sh scheduled ${BACKUP_KEEP}
+EOF
+        old=$(cat "$timer" 2>/dev/null || true)
+        cat > "$timer" <<EOF || return 1
+[Unit]
+Description=Scheduled backup of the Calagopus Panel
+
+[Timer]
+OnCalendar=${calendar}
+Persistent=true
+RandomizedDelaySec=${delay}
+
+[Install]
+WantedBy=timers.target
+EOF
+        chmod 644 "${BACKUP_UNIT}.service" "$timer" && systemctl daemon-reload || return 1
+        if [[ $old != "$(cat "$timer")" ]] || ! systemctl is-active --quiet calagopus-backup.timer; then
+            touch "${INSTALL_DIR}/backup.sh"
+            systemctl enable --quiet calagopus-backup.timer \
+                && systemctl restart calagopus-backup.timer || return 1
+        fi
+    elif [[ $BACKUP_SCHEDULE == "off" && -f $timer ]]; then
+        systemctl disable --quiet --now calagopus-backup.timer || return 1
+        rm -f "${BACKUP_UNIT}.service" "$timer"
+        systemctl daemon-reload || return 1
+    fi
+    [[ -n $BACKUP_SCHEDULE ]] || return 0
+    save_setting BACKUP_SCHEDULE "$BACKUP_SCHEDULE" && save_setting BACKUP_KEEP "$BACKUP_KEEP"
+}
+
+make_backup() {
+    local file
+    write_backup_script
+    info "Backing up the Panel; it keeps running"
+    file=$("${INSTALL_DIR}/backup.sh" panel) || die "the backup was not made; see the error above"
+    success "Backup saved as $file ($(du -h "$file" | cut -f 1))"
+    info "It contains passwords and the encryption key, so keep it private, and copy it to another place"
+    if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+        info "The files of your game servers are not included; back them up in the Panel"
+    fi
+}
+
+backup_info() { sed -n "s/^$1=//p" <<< "$2" | head -n 1; }
+
+# "1.10.0" is newer than "1.9.2".
+version_is_newer() {
+    [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -n 1) == "$1" ]]
+}
+
+# Only files and folders that a backup contains, and nothing that points outside of it.
+valid_backup_paths() {
+    local folders="calagopus-wings|${BACKUP_FOLDERS// /|}"
+    ! grep -Eq '(^|/)\.\.(/|$)' <<< "$1" \
+        && ! grep -Evq "^(backup\.info|database\.sql\.gz|compose\.yml|\.installer\.conf|\.installer-state|wings-config\.yml|caddy/Caddyfile|(${folders})(/.*)?)\$" <<< "$1"
+}
+
+encryption_key_line() { grep -E '^[[:space:]]*-[[:space:]]*["'\'']?APP_ENCRYPTION_KEY=' "$1"; }
+
+# Check the backup and ask before replacing anything.
+check_backup() {
+    local file=$1 paths listing details created version installed mode needed free name
+    [[ -f $file && -r $file ]] || die "cannot read the backup file: $file"
+    info "Checking the backup"
+    if ! gzip -t "$file" 2>/dev/null || ! paths=$(tar -tzf "$file" 2>/dev/null) \
+        || ! listing=$(tar --numeric-owner -tvzf "$file" 2>/dev/null); then
+        die "the backup is damaged or is not a .tar.gz file: $file"
+    fi
+    for name in backup.info database.sql.gz compose.yml .installer.conf; do
+        [[ $(grep -Fxc -- "$name" <<< "$paths") == 1 ]] || die "this is not a complete Panel backup; $name is missing or present twice"
+    done
+    if ! valid_backup_paths "$paths" || grep -qv '^[-dlh]' <<< "$listing"; then
+        die "the backup contains unexpected files, so it was not used"
+    fi
+    details=$(tar -xzOf "$file" backup.info)
+    created=$(backup_info created "$details")
+    version=$(backup_info version "$details")
+    mode=$(backup_info mode "$details")
+    needed=$(backup_info database_size "$details")
+    [[ $created =~ ^[0-9]{8}T[0-9]{6}Z$ && $version =~ ^[0-9A-Za-z.:+_@/-]+$ && $mode == @(aio|panel) && $needed =~ ^[0-9]{1,12}$ ]] \
+        || die "the backup's details are not valid"
+    [[ $mode == "$DEPLOYMENT_MODE" ]] \
+        || die "this is a backup of \"$(mode_name "$mode")\", but \"$(mode_name "$DEPLOYMENT_MODE")\" is installed here"
+
+    installed=$(installed_version)
+    if [[ $version == "unknown" || $installed == "unknown" ]]; then
+        warn "Could not compare the Panel version of the backup ($version) with the installed one ($installed)"
+    elif version_is_newer "$(grep -Eo '^[0-9.]+' <<< "$version")" "$(grep -Eo '^[0-9.]+' <<< "$installed")"; then
+        die "this backup is from Panel $version, but $installed is installed; update with --update first"
+    fi
+
+    # Room for the unpacked backup, its database and the safety backup, plus 256 MiB.
+    needed=$((needed + $(awk '{size += $3} END {printf "%d", size / 1024}' <<< "$listing") + 262144))
+    needed=$((needed + $( (cd "$INSTALL_DIR" && du -sck postgres $BACKUP_FOLDERS 2>/dev/null || true) | awk 'END {print $1}')))
+    free=$(df -Pk "$INSTALL_DIR" | awk 'NR == 2 {print $4}')
+    ((free >= needed)) || die "not enough disk space to restore: it needs $((needed / 1024)) MiB, but only $((free / 1024)) MiB is free"
+
+    info "Backup from ${created:0:4}-${created:4:2}-${created:6:2} ${created:9:2}:${created:11:2} UTC, made with Panel $version"
+    if [[ $IMAGE_VARIANT != "heavy" ]] && grep -Eq '^build/extensions/.' <<< "$paths"; then
+        warn "The backup has extensions, which need the Heavy image; add it with --switch-to-heavy after restoring"
+    fi
+    warn "This replaces the Panel's users, servers and settings. Everything added after the backup is removed from the Panel"
+    if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+        warn "The files of your game servers are not in the backup and stay as they are"
+    fi
+    if ! $ASSUME_YES; then
+        has_terminal || die "add --yes to restore without a terminal"
+        confirm_default_no "Restore this backup?" || { info "Nothing was changed"; exit 0; }
+    fi
+}
+
+mode_name() { if [[ $1 == "aio" ]]; then printf 'All-in-One'; else printf 'Panel only'; fi; }
+
+# Keep this server's compose.yml, but use the backup's encryption key.
+restore_encryption_key() {
+    local line key_line
+    key_line=$(encryption_key_line "${RESTORE_WORK}/new/compose.yml") || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ ! $line =~ ^[[:space:]]*-[[:space:]]*[\"\']?APP_ENCRYPTION_KEY= ]] || line=$key_line
+        printf '%s\n' "$line"
+    done < "${INSTALL_DIR}/compose.yml" > "${RESTORE_WORK}/compose.yml" || return 1
+    cp -p "${INSTALL_DIR}/compose.yml" "${RESTORE_WORK}/old/" \
+        && mv -f "${RESTORE_WORK}/compose.yml" "${INSTALL_DIR}/compose.yml" \
+        && compose config --quiet
+}
+
+# "set -e" does not work here, as in backup_before_update.
+apply_backup() {
+    local folder
+    compose stop || return 1
+    for folder in $BACKUP_FOLDERS; do
+        [[ -e "${INSTALL_DIR}/${folder}" || -e "${RESTORE_WORK}/new/${folder}" ]] || continue
+        mkdir -p "${INSTALL_DIR}/${folder}" "${RESTORE_WORK}/new/${folder}" "${RESTORE_WORK}/old/build" \
+            && mv -T "${INSTALL_DIR}/${folder}" "${RESTORE_WORK}/old/${folder}" \
+            && mv -T "${RESTORE_WORK}/new/${folder}" "${INSTALL_DIR}/${folder}" || return 1
+    done
+    # The cache holds values from the old database.
+    rm -f -- "${INSTALL_DIR}/cache/dump.rdb"
+    restore_encryption_key || return 1
+    RESTORING_DATABASE=true
+    restore_database "${RESTORE_WORK}/new/database.sql.gz" \
+        && compose up -d --pull never || return 1
+    updated_service_works || { compose logs --no-color --tail 50 web >&2; return 1; }
+}
+
+rollback_restore() {
+    local path
+    # Always finish the rollback, even after Ctrl+C.
+    trap '' INT TERM HUP PIPE
+    trap - ERR
+    set +e
+    ROLLBACK_LOG="${INSTALL_DIR}/backups/restore.log"
+    warn "Putting the Panel back as it was; this can take a few minutes"
+    compose stop
+    for path in $BACKUP_FOLDERS compose.yml; do
+        [[ -e "${RESTORE_WORK}/old/${path}" ]] || continue
+        rm -rf -- "${INSTALL_DIR:?}/${path}"
+        mv -T "${RESTORE_WORK}/old/${path}" "${INSTALL_DIR}/${path}"
+    done
+    rm -f -- "${INSTALL_DIR}/cache/dump.rdb"
+    if { ! $RESTORING_DATABASE || restore_database "${RESTORE_WORK}/old/database.sql.gz"; } \
+        && compose up -d --pull never \
+        && { ! $PANEL_WORKED || updated_service_works; }; then
+        rm -rf -- "$RESTORE_WORK"
+        die "$1; the Panel was put back as it was"
+    fi
+    die "$1, and the Panel could not be put back as it was. Its data is in $RESTORE_WORK; see $ROLLBACK_LOG"
+}
+
+restore_panel() {
+    local file safety version url
+    file=$(realpath -- "$RESTORE_FILE" 2>/dev/null) || die "cannot read the backup file: $RESTORE_FILE"
+    compose config --quiet
+    [[ $(encryption_key_line "${INSTALL_DIR}/compose.yml" | wc -l) == 1 ]] \
+        || die "expected exactly one APP_ENCRYPTION_KEY entry in compose.yml"
+    check_backup "$file"
+
+    install -d -m 700 "${INSTALL_DIR}/backups"
+    RESTORE_WORK=$(mktemp -d "${INSTALL_DIR}/backups/restore.XXXXXX")
+    trap 'rm -rf -- "$RESTORE_WORK"; die "the restore was interrupted; nothing was changed"' INT TERM HUP
+    mkdir "${RESTORE_WORK}/new" "${RESTORE_WORK}/old"
+    if ! tar --numeric-owner -xzf "$file" -C "${RESTORE_WORK}/new" || [[ -L "${RESTORE_WORK}/new/data" ]] \
+        || [[ $(encryption_key_line "${RESTORE_WORK}/new/compose.yml" | wc -l) != 1 ]] \
+        || ! grep -q 'PostgreSQL database dump complete' <<< "$(gzip -dc "${RESTORE_WORK}/new/database.sql.gz" | tail -n 10)"; then
+        rm -rf -- "$RESTORE_WORK"
+        die "the backup is not complete; nothing was changed"
+    fi
+
+    version=$(installed_version)
+    if panel_responds 3; then PANEL_WORKED=true; fi
+    if sftp_responds 1; then UPDATE_HAD_SFTP=true; fi
+    write_backup_script
+    trap 'rollback_restore "the restore was interrupted"' INT TERM HUP
+    info "Stopping the Panel and backing up its current data"
+    if ! compose stop web || ! compose up -d --pull never db \
+        || ! safety=$(PANEL_VERSION=$version "${INSTALL_DIR}/backup.sh" before-restore) \
+        || ! tar -xzf "$safety" -C "${RESTORE_WORK}/old" database.sql.gz; then
+        rollback_restore "the current data could not be backed up, so nothing was restored"
+    fi
+    # Keep the scheduled backup waiting until the restore is done.
+    exec 9> "${INSTALL_DIR}/backups/.lock"
+    flock 9
+
+    info "Restoring the backup"
+    if ! apply_backup; then
+        rollback_restore "the backup could not be restored"
+    fi
+    trap - INT TERM HUP
+    rm -rf -- "$RESTORE_WORK"
+    success "The backup was restored. Log in with an account from the backup"
+    info "To undo this, run the installer with --restore $safety"
+    url=$(compose exec -T db psql -U panel -d panel -At -c "SELECT value FROM settings WHERE key = 'app::url'" </dev/null 2>/dev/null | tr -d '\r' || true)
+    if [[ -n $url && ${url%/} != "$(panel_url)" ]]; then
+        warn "The backup was made for $url, but this Panel is at $(panel_url); change the URL under Admin > Settings, and any old addresses under Admin > Nodes"
+    fi
+    run_checks 12 || die "the backup was restored, but some checks failed; see the warnings above"
+}
+
+# ------------------------------------------------------------------------------
 # Completion summaries
 # ------------------------------------------------------------------------------
 
@@ -3710,6 +4558,8 @@ print_panel_summary() {
     [[ $IMAGE_VARIANT == "heavy" ]] && variant_name="Heavy (extensions enabled)" || variant_name="Basic (no extension builds)"
     [[ $DEPLOYMENT_MODE != "aio" ]] || notes+=$'\n'"${GREEN}SFTP port:${RESET}    ${SFTP_PORT:-2022}"
     [[ $REQUIRE_2FA != "yes" ]] || notes+=$'\n'"${GREEN}First login:${RESET}  Set up two-factor authentication with an authenticator app"
+    [[ $BACKUP_SCHEDULE == @(|off) ]] \
+        || notes+=$'\n'"${GREEN}Backups:${RESET}      Panel $(backup_schedule_text "$BACKUP_SCHEDULE"), in ${INSTALL_DIR}/backups; copy them to another place too"
 
     cat <<EOF
 
@@ -3768,14 +4618,7 @@ EOF
 # ------------------------------------------------------------------------------
 
 save_heavy_variant() {
-    if [[ -f "${INSTALL_DIR}/.installer.conf" ]]; then
-        if grep -q '^IMAGE_VARIANT=' "${INSTALL_DIR}/.installer.conf"; then
-            sed -i 's/^IMAGE_VARIANT=.*/IMAGE_VARIANT=heavy/' "${INSTALL_DIR}/.installer.conf"
-        else
-            printf 'IMAGE_VARIANT=heavy\n' >> "${INSTALL_DIR}/.installer.conf"
-        fi
-        chmod 600 "${INSTALL_DIR}/.installer.conf"
-    fi
+    [[ ! -f $CONFIG_FILE ]] || save_setting IMAGE_VARIANT heavy
 }
 
 switch_to_heavy() {
@@ -3852,6 +4695,131 @@ switch_to_heavy() {
 }
 
 # ------------------------------------------------------------------------------
+# Menu for a server that already has an installation
+# ------------------------------------------------------------------------------
+
+# The options for the chosen action.
+MENU_OPTIONS=()
+
+# saved_setting DIRECTORY NAME: an empty setting is saved as two quotes.
+saved_setting() { sed -n "s/^$2=//p" "$1/.installer.conf" 2>/dev/null | tail -n 1 | sed "s/^''\$//"; }
+
+is_installed() { [[ -f "$1/.installer.conf" ]]; }
+
+is_published() { [[ -f "$1/compose.yml" && $(cat "$1/.installer-state" 2>/dev/null || true) == "published" ]]; }
+
+show_menu() {
+    local panel=false wings=false panel_only="" wings_only="" schedule answer index
+    local -a labels=() actions=()
+    if is_installed "$PANEL_INSTALL_DIR"; then panel=true; fi
+    if is_installed "$WINGS_INSTALL_DIR"; then wings=true; fi
+    # With both on one server, most actions need to know which one is meant.
+    if $panel && $wings; then panel_only=" --panel-only" wings_only=" --wings-only"; fi
+
+    if $panel && ! is_published "$PANEL_INSTALL_DIR"; then
+        labels+=("Finish installing the Panel") actions+=("--finish$panel_only")
+    elif $panel; then
+        schedule=$(saved_setting "$PANEL_INSTALL_DIR" BACKUP_SCHEDULE)
+        labels+=("Update the Panel" "Check the Panel" "Back up the Panel now" "Restore a Panel backup")
+        actions+=("--update$panel_only" "--check$panel_only" "--backup" "restore")
+        if [[ $schedule == @(|off) ]]; then
+            labels+=("Turn on scheduled Panel backups")
+        else
+            labels+=("Change the scheduled Panel backups (now $(backup_schedule_text "$schedule"))")
+        fi
+        actions+=("schedule")
+        if [[ $(saved_setting "$PANEL_INSTALL_DIR" IMAGE_VARIANT) != "heavy" ]]; then
+            labels+=("Switch to the Heavy image, for extensions") actions+=("--switch-to-heavy")
+        fi
+    fi
+    if $wings && ! is_published "$WINGS_INSTALL_DIR"; then
+        labels+=("Finish installing Wings") actions+=("--finish$wings_only")
+    elif $wings; then
+        labels+=("Update Wings" "Check Wings") actions+=("--update$wings_only" "--check$wings_only")
+        if ! INSTALL_DIR=$WINGS_INSTALL_DIR wings_is_paired; then
+            labels+=("Pair Wings with a Panel") actions+=("--pair")
+        fi
+    fi
+    if ! $panel; then
+        labels+=("Install the Panel on this server too") actions+=("--panel-only")
+    elif ! $wings && [[ $(saved_setting "$PANEL_INSTALL_DIR" DEPLOYMENT_MODE) == "panel" ]]; then
+        labels+=("Install Wings on this server too") actions+=("--wings-only")
+    fi
+    labels+=("Exit") actions+=("exit")
+
+    while true; do
+        printf 'There is already a Calagopus installation here. What do you want to do?\n'
+        for index in "${!labels[@]}"; do
+            printf ' %2d) %s\n' $((index + 1)) "${labels[index]}"
+        done
+        while true; do
+            read_terminal -r -p "Selection: " answer
+            answer=$(clean_input "$answer")
+            answer=${answer%[.)]}
+            [[ ! $answer =~ ^[1-9][0-9]?$ ]] || ((answer > ${#labels[@]})) || break
+            warn "Choose one of the numbers above."
+        done
+        case "${actions[answer - 1]}" in
+            exit) exit 0 ;;
+            restore) choose_backup && return 0 ;;
+            schedule) choose_backup_schedule; return 0 ;;
+            *) read -r -a MENU_OPTIONS <<< "${actions[answer - 1]}"; return 0 ;;
+        esac
+    done
+}
+
+# Status 1 means to go back to the menu.
+choose_backup() {
+    local answer file name time kind index
+    local -a files=()
+    # Newest first, by the time in the name.
+    mapfile -t files < <(find "${PANEL_INSTALL_DIR}/backups" -maxdepth 1 -type f -regextype posix-extended \
+        -regex '.*/(panel|scheduled|before-restore)-[0-9]{8}T[0-9]{6}Z\.tar\.gz' -printf '%f\n' 2>/dev/null \
+        | sed -E 's/^(.*)-([0-9]{8}T[0-9]{6}Z)/\2 \1-\2/' | sort -r | head -n 15 | cut -d ' ' -f 2)
+    if ((${#files[@]})); then
+        printf 'Which backup do you want to restore?\n'
+        for index in "${!files[@]}"; do
+            name=${files[index]%.tar.gz}
+            time=${name##*-}
+            case "$name" in
+                scheduled-*) kind="scheduled" ;;
+                before-restore-*) kind="made before a restore" ;;
+                *) kind="made by hand" ;;
+            esac
+            printf ' %2d) %s-%s-%s %s:%s UTC, %s (%s)\n' $((index + 1)) "${time:0:4}" "${time:4:2}" "${time:6:2}" \
+                "${time:9:2}" "${time:11:2}" "$kind" "$(du -h "${PANEL_INSTALL_DIR}/backups/${files[index]}" | cut -f 1)"
+        done
+        printf 'You can also type the path of another backup file.\n'
+    else
+        printf 'There are no backups in %s/backups. Type the path of a backup file.\n' "$PANEL_INSTALL_DIR"
+    fi
+    while true; do
+        read_terminal -r -p "Backup (- to go back): " answer
+        answer=$(clean_input "$answer")
+        [[ $answer != "-" ]] || return 1
+        if [[ $answer =~ ^[1-9][0-9]?$ ]] && ((answer <= ${#files[@]})); then
+            file="${PANEL_INSTALL_DIR}/backups/${files[answer - 1]}"
+        else
+            file=${answer/#\~\//${HOME:-/root}/}
+        fi
+        if [[ -f $file ]]; then
+            MENU_OPTIONS=(--restore "$file")
+            return 0
+        fi
+        warn "That file does not exist."
+    done
+}
+
+choose_backup_schedule() {
+    PREVIOUS[backup_schedule]=$(saved_setting "$PANEL_INSTALL_DIR" BACKUP_SCHEDULE)
+    [[ ${PREVIOUS[backup_schedule]} != "off" ]] || PREVIOUS[backup_schedule]=""
+    PREVIOUS[backup_keep]=$(saved_setting "$PANEL_INSTALL_DIR" BACKUP_KEEP)
+    prompt_backup_schedule
+    MENU_OPTIONS=(--backup-every "$BACKUP_SCHEDULE")
+    [[ $BACKUP_SCHEDULE == "off" ]] || MENU_OPTIONS+=(--backup-keep "$BACKUP_KEEP")
+}
+
+# ------------------------------------------------------------------------------
 # Main installer flow
 # ------------------------------------------------------------------------------
 
@@ -3859,6 +4827,13 @@ main() {
     parse_options "$@"
     [[ $EUID -eq 0 ]] || die "run this installer as root (for example: sudo bash install.sh)"
     print_banner
+
+    # Run without options on a server that already has an installation.
+    if (($# == 0)) && has_terminal && { is_installed "$PANEL_INSTALL_DIR" || is_installed "$WINGS_INSTALL_DIR"; }; then
+        show_menu
+        set -- "${MENU_OPTIONS[@]}"
+        parse_options "$@"
+    fi
 
     if $PAIR_ONLY; then
         if $UPDATE || $CHECK_ONLY || $FINISH_ONLY || $SWITCH_TO_HEAVY; then
@@ -3878,6 +4853,32 @@ main() {
         return
     fi
 
+    if $BACKUP || [[ -n $RESTORE_FILE ]]; then
+        DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-panel}
+        [[ -f "${PANEL_INSTALL_DIR}/compose.yml" ]] || die "no Panel is installed here; to restore a backup, install the Panel first"
+        load_installation
+        if $BACKUP; then
+            make_backup
+        else
+            restore_panel
+        fi
+        return
+    fi
+
+    # Used alone with an installed Panel, these options only change this setting.
+    if [[ -n $BACKUP_SCHEDULE$BACKUP_KEEP && -f "${PANEL_INSTALL_DIR}/compose.yml" ]] \
+        && (($# == (${#BACKUP_SCHEDULE} > 0) * 2 + (${#BACKUP_KEEP} > 0) * 2)); then
+        DEPLOYMENT_MODE="panel"
+        load_installation
+        apply_backup_schedule || die "could not change the scheduled backups"
+        if [[ $BACKUP_SCHEDULE == "off" ]]; then
+            success "Scheduled backups are off; existing backups were kept"
+        else
+            success "The Panel is backed up $(backup_schedule_text "$BACKUP_SCHEDULE"); the newest $BACKUP_KEEP are kept in ${INSTALL_DIR}/backups"
+        fi
+        return
+    fi
+
     if $UPDATE || $CHECK_ONLY; then
         if $FINISH_ONLY || $SWITCH_TO_HEAVY || { $UPDATE && $CHECK_ONLY; }; then
             die "use only one of --update, --check, --finish and --switch-to-heavy"
@@ -3886,6 +4887,7 @@ main() {
         if $UPDATE; then
             check_host
             update_installation
+            set_up_backup_schedule
             run_checks 12 || die "the update finished, but some checks failed; see the warnings above"
         else
             # Retry in case a container has just restarted.
@@ -3948,6 +4950,7 @@ main() {
         wait_for_panel
         bootstrap_admin
         publish_panel
+        set_up_backup_schedule
         run_post_install_checks
         print_panel_summary
         return
@@ -3971,10 +4974,12 @@ main() {
             if [[ $DEPLOYMENT_MODE == "aio" ]]; then
                 prompt_node_limits
                 prompt_game_ports
+                prompt_backup_storage
             fi
             prompt_eggs
             prompt_mail
             prompt_two_factor
+            prompt_backup_schedule
         fi
         prompt_swap
         check_install_target
@@ -4002,6 +5007,7 @@ main() {
     wait_for_panel
     bootstrap_admin
     publish_panel
+    set_up_backup_schedule
     run_post_install_checks
     print_panel_summary
 }
