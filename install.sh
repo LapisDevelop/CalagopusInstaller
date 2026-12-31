@@ -64,6 +64,17 @@ DISK_PERCENT=""
 # Ports for game servers ("none" to skip) and the address players see.
 GAME_PORTS=""
 GAME_ADDRESS=""
+# Public SFTP port; 2022 if empty.
+SFTP_PORT=""
+# Outgoing mail ("none" to skip). The password is never saved.
+SMTP_HOST=""
+SMTP_PORT=""
+SMTP_SECURITY=""
+SMTP_USERNAME=""
+SMTP_PASSWORD="${CALAGOPUS_SMTP_PASSWORD:-}"
+SMTP_FROM=""
+# "yes" if administrators must use two-factor authentication.
+REQUIRE_2FA=""
 # Egg collections to add to the Panel ("none" to skip) and eggs to install from them.
 EGG_REPOS=""
 EGGS=""
@@ -235,15 +246,23 @@ Options:
   --disk-percent N        Disk for game servers, in % of the total (default: 90)
   --game-ports PORTS      Ports to create for game servers, e.g., 25565-25600,30000
   --game-address ADDRESS  IP or domain shown to players (default: the server's IPv4)
+  --sftp-port PORT        Port for SFTP (default: 2022)
   --egg-repos LIST        Egg collections to add, e.g., games,pelican-minecraft, or all;
                           also takes the https address of any Git repository with eggs
   --eggs NAMES            Eggs to install, e.g., "Paper, Velocity", or all
+  --smtp-host HOST        Mail server the Panel sends email through
+  --smtp-port PORT        Port of the mail server (default: 587)
+  --smtp-security TYPE    starttls, tls or none (default: tls on port 465, else starttls)
+  --smtp-username USER    Username for the mail server
+  --smtp-from EMAIL       Address the emails come from (default: the username)
+  --require-2fa           Administrators must use two-factor authentication
   --swap-size N           Set the server's swap to N GiB; 0 turns it off
   --skip-dns-check        Do not require the domain's A record to match --public-ip
   -h, --help              Show this help
 
 For unattended setup, set the CALAGOPUS_ADMIN_PASSWORD environment variable.
 For unattended pairing, set the CALAGOPUS_PANEL_API_KEY environment variable.
+For a mail server with a password, set the CALAGOPUS_SMTP_PASSWORD environment variable.
 They are never saved by the installer.
 EOF
 }
@@ -328,13 +347,44 @@ parse_options() {
             --game-ports)
                 (($# >= 2)) || die "--game-ports requires a port or range"
                 GAME_PORTS=$(normalize_game_ports "$2")
-                valid_game_ports "$GAME_PORTS" || die "--game-ports must be $GAME_PORTS_RULE"
                 shift 2 ;;
             --game-address)
                 (($# >= 2)) || die "--game-address requires an IP or domain"
                 GAME_ADDRESS=$(normalize_game_address "$2")
                 valid_game_address "$GAME_ADDRESS" || die "invalid game address: $2"
                 shift 2 ;;
+            --sftp-port)
+                (($# >= 2)) || die "--sftp-port requires a port"
+                SFTP_PORT=$(clean_input "$2")
+                valid_sftp_port "$SFTP_PORT" || die "--sftp-port must be $SFTP_PORT_RULE"
+                shift 2 ;;
+            --smtp-host)
+                (($# >= 2)) || die "--smtp-host requires a mail server"
+                SMTP_HOST=$(normalize_smtp_host "$2")
+                valid_smtp_host "$SMTP_HOST" || die "invalid mail server: $2"
+                SMTP_PORT=${SMTP_PORT:-$(smtp_host_port "$2")}
+                shift 2 ;;
+            --smtp-port)
+                (($# >= 2)) || die "--smtp-port requires a port"
+                SMTP_PORT=$(clean_input "$2")
+                valid_port "$SMTP_PORT" || die "--smtp-port must be a number from 1 to 65535"
+                shift 2 ;;
+            --smtp-security)
+                (($# >= 2)) || die "--smtp-security requires starttls, tls or none"
+                SMTP_SECURITY=$(normalize_smtp_security "$2")
+                valid_smtp_security "$SMTP_SECURITY" || die "--smtp-security must be starttls, tls or none"
+                shift 2 ;;
+            --smtp-username)
+                (($# >= 2)) || die "--smtp-username requires a username"
+                SMTP_USERNAME=$(clean_input "$2")
+                valid_smtp_username "$SMTP_USERNAME" || die "the mail username must contain 1-255 characters on one line"
+                shift 2 ;;
+            --smtp-from)
+                (($# >= 2)) || die "--smtp-from requires an email address"
+                SMTP_FROM=$(normalize_admin_email "$2")
+                valid_admin_email "$SMTP_FROM" || die "invalid sender address: $2"
+                shift 2 ;;
+            --require-2fa) REQUIRE_2FA="yes"; shift ;;
             --egg-repos)
                 (($# >= 2)) || die "--egg-repos requires a collection"
                 EGG_REPOS=$(normalize_egg_repos "$2")
@@ -355,6 +405,8 @@ parse_options() {
             *) die "unknown option: $1" ;;
         esac
     done
+    # Checked last, because --sftp-port may come after --game-ports.
+    [[ -z $GAME_PORTS ]] || valid_game_ports "$GAME_PORTS" || die "--game-ports must be $(game_ports_rule)"
 }
 
 # ------------------------------------------------------------------------------
@@ -462,6 +514,37 @@ normalize_game_ports() {
 
 normalize_game_address() {
     normalize_ipv4 "$1"
+}
+
+# "smtps://Smtp.example.com:465" becomes "smtp.example.com", and "-" becomes "none".
+normalize_smtp_host() {
+    local value
+    value=$(normalize_ipv4 "$1")
+    case "$value" in
+        -|no|none) value="none" ;;
+    esac
+    printf '%s' "$value"
+}
+
+# Print the port in "smtp.example.com:465", if there is one.
+smtp_host_port() {
+    local value
+    value=$(clean_input "$1")
+    [[ $value =~ :([0-9]+)/?$ ]] || return 0
+    value=${BASH_REMATCH[1]}
+    if valid_port "$value"; then printf '%s' "$value"; fi
+}
+
+normalize_smtp_security() {
+    local value
+    value=$(clean_input "$1")
+    value=${value,,}
+    case "${value%[.)]}" in
+        1|starttls|start_tls) value="starttls" ;;
+        2|tls|ssl|ssl/tls|implicit_tls) value="tls" ;;
+        3|none|no|-) value="none" ;;
+    esac
+    printf '%s' "$value"
 }
 
 # "1, 3" becomes "games,generic", and "-" becomes "none".
@@ -593,7 +676,19 @@ valid_swap_size() {
     [[ $1 =~ ^(0|[1-9][0-9]?)$ ]] && (($1 <= 64))
 }
 
-readonly GAME_PORTS_RULE="ports from 1024 to 65535 without 2019, 2022, 8000 and 8080, e.g., 25565-25600,30000"
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535))
+}
+
+readonly SFTP_PORT_RULE="a port from 1024 to 65535 other than 2019, 8000 and 8080"
+
+valid_sftp_port() {
+    valid_port "$1" && (($1 >= 1024 && $1 != 2019 && $1 != 8000 && $1 != 8080))
+}
+
+game_ports_rule() {
+    printf 'ports from 1024 to 65535 without 2019, %s, 8000 and 8080, e.g., 25565-25600,30000' "${SFTP_PORT:-2022}"
+}
 
 # Calagopus and Caddy use the ports that are refused here.
 valid_game_ports() {
@@ -605,7 +700,7 @@ valid_game_ports() {
     for part in "${parts[@]}"; do
         first=${part%-*} last=${part#*-}
         ((first >= 1024 && last <= 65535 && first <= last)) || return 1
-        for used in 2019 2022 8000 8080; do
+        for used in 2019 "${SFTP_PORT:-2022}" 8000 8080; do
             ((used < first || used > last)) || return 1
         done
     done
@@ -613,6 +708,18 @@ valid_game_ports() {
 
 valid_game_address() {
     validate_ipv4 "$1" || valid_domain "$1"
+}
+
+valid_smtp_host() {
+    [[ $1 == "none" ]] || validate_ipv4 "$1" || valid_domain "$1"
+}
+
+valid_smtp_security() {
+    [[ $1 == "starttls" || $1 == "tls" || $1 == "none" ]]
+}
+
+valid_smtp_username() {
+    [[ $1 != *$'\n'* && ${#1} -ge 1 && ${#1} -le 255 ]]
 }
 
 # In the order of the numbers in the question.
@@ -747,6 +854,8 @@ EOF
         [[ -z $ADMIN_USERNAME && -z $ADMIN_EMAIL && -z $ADMIN_FIRST_NAME && -z $ADMIN_LAST_NAME ]] \
             || die "administrator options apply only to Panel and AIO installations"
         [[ -z $EGG_REPOS && -z $EGGS ]] || die "--egg-repos and --eggs apply only to Panel and AIO installations"
+        [[ -z $SMTP_HOST$SMTP_PORT$SMTP_SECURITY$SMTP_USERNAME$SMTP_FROM && -z $REQUIRE_2FA ]] \
+            || die "the --smtp options and --require-2fa apply only to Panel and AIO installations"
         [[ $ACCESS_MODE != "ip" ]] || die "--no-domain applies only to Panel and AIO; use --wings-proxy-mode when Wings has no domain"
 
         if [[ -n $DOMAIN ]]; then
@@ -781,6 +890,8 @@ EOF
             || die "--memory-percent and --disk-percent do not apply to Panel only, because it has no node"
         [[ $DEPLOYMENT_MODE == "aio" || ( -z $GAME_PORTS && -z $GAME_ADDRESS ) ]] \
             || die "--game-ports and --game-address do not apply to Panel only, because it has no node"
+        [[ $DEPLOYMENT_MODE == "aio" || -z $SFTP_PORT ]] \
+            || die "--sftp-port does not apply to Panel only, because it has no SFTP"
     fi
 
     if [[ $DEPLOYMENT_MODE != "wings" && -z $IMAGE_VARIANT ]]; then
@@ -1100,17 +1211,45 @@ prompt_node_limits() {
     [[ -n $DISK_PERCENT ]] || ask_percent DISK_PERCENT "Disk" "$(total_disk_mib)" "${PREVIOUS[disk_percent]:-90}"
 }
 
+port_in_use() {
+    command -v ss >/dev/null && [[ -n $(ss -Htln "sport = :$1" 2>/dev/null) ]]
+}
+
+prompt_sftp_port() {
+    local default=${PREVIOUS[sftp_port]:-2022}
+    [[ $DEPLOYMENT_MODE != "panel" ]] || return 0
+    $ASKED_INTERACTIVELY && has_terminal || return 0
+    while [[ -z $SFTP_PORT ]]; do
+        read_terminal -r -p "Port for SFTP, used to upload files to game servers [$default]: " SFTP_PORT
+        SFTP_PORT=$(clean_input "$SFTP_PORT")
+        SFTP_PORT=${SFTP_PORT:-$default}
+        if ! valid_sftp_port "$SFTP_PORT"; then
+            warn "Enter $SFTP_PORT_RULE."
+        elif [[ -n $GAME_PORTS ]] && ! valid_game_ports "$GAME_PORTS"; then
+            warn "Port $SFTP_PORT is one of the game ports; choose another one."
+        elif port_in_use "$SFTP_PORT"; then
+            warn "Port $SFTP_PORT is already in use on this server; choose another one."
+        else
+            break
+        fi
+        SFTP_PORT=""
+    done
+}
+
 prompt_game_ports() {
     local default=${PREVIOUS[game_ports]:-25565-25600}
     if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
         [[ -z $GAME_ADDRESS || -n $GAME_PORTS ]] || die "--game-address also needs --game-ports"
         return 0
     fi
+    # Do not offer ports that include the SFTP port.
+    valid_game_ports "$default" || default="25565-25600"
+    valid_game_ports "$default" || default="25601-25636"
     while [[ -z $GAME_PORTS ]]; do
         read_terminal -r -p "Ports for game servers (- for none) [$default]: " GAME_PORTS
         GAME_PORTS=$(normalize_game_ports "${GAME_PORTS:-$default}")
         valid_game_ports "$GAME_PORTS" && break
-        warn "Enter $GAME_PORTS_RULE."
+        warn "Enter $(game_ports_rule)."
         GAME_PORTS=""
     done
     [[ $GAME_PORTS != "none" ]] || return 0
@@ -1214,6 +1353,171 @@ EOF
     done
 }
 
+default_smtp_security() {
+    [[ $1 == 465 ]] && printf 'tls' || printf 'starttls'
+}
+
+# The username if it is an email address, otherwise noreply@ the Panel's domain.
+default_smtp_from() {
+    if valid_admin_email "$SMTP_USERNAME" && [[ $SMTP_USERNAME == *@*.* ]]; then
+        printf '%s' "$SMTP_USERNAME"
+    elif [[ -n $DOMAIN ]]; then
+        printf 'noreply@%s' "$DOMAIN"
+    else
+        printf '%s' "$ADMIN_EMAIL"
+    fi
+}
+
+# Try to log in to the mail server and print the problem, if any.
+smtp_problem() {
+    local scheme="smtp" status=0 login="" errors
+    local -a options=(-sS -o /dev/null --connect-timeout 10 --max-time 20)
+    [[ $SMTP_SECURITY != "tls" ]] || scheme="smtps"
+    [[ $SMTP_SECURITY != "starttls" ]] || options+=(--ssl-reqd)
+    if [[ -n $SMTP_USERNAME ]]; then
+        login="${SMTP_USERNAME}:${SMTP_PASSWORD}"
+        login=${login//\\/\\\\}
+        login=${login//\"/\\\"}
+    fi
+    errors=$(curl "${options[@]}" --config <([[ -z $login ]] || printf 'user = "%s"\n' "$login") \
+        "${scheme}://${SMTP_HOST}:${SMTP_PORT}" 2>&1) || status=$?
+    # After logging in, curl sends HELP, which some servers refuse.
+    [[ $errors != *"Command failed: 5"* ]] || status=0
+    case "$status" in
+        6) printf 'could not find %s' "$SMTP_HOST" ;;
+        7) printf 'could not connect to %s on port %s' "$SMTP_HOST" "$SMTP_PORT" ;;
+        28) printf 'no answer from %s on port %s; check the port and encryption, or your hosting provider may block mail' "$SMTP_HOST" "$SMTP_PORT" ;;
+        35|64) printf 'the encryption does not match port %s' "$SMTP_PORT" ;;
+        60) printf 'the certificate of %s is not valid' "$SMTP_HOST" ;;
+        67) printf 'the mail server refused the username or password' ;;
+        0) ;;
+        *) printf '%s did not answer like a mail server (%s)' "$SMTP_HOST" "${errors:0:200}" ;;
+    esac
+}
+
+# Fill in the mail settings that were not given.
+finish_smtp_settings() {
+    SMTP_PORT=${SMTP_PORT:-587}
+    SMTP_SECURITY=${SMTP_SECURITY:-$(default_smtp_security "$SMTP_PORT")}
+    SMTP_FROM=${SMTP_FROM:-$(default_smtp_from)}
+}
+
+prompt_mail() {
+    local answer default problem
+    if ! { $ASKED_INTERACTIVELY && has_terminal; }; then
+        if [[ -z $SMTP_HOST || $SMTP_HOST == "none" ]]; then
+            [[ -z $SMTP_PORT$SMTP_SECURITY$SMTP_USERNAME$SMTP_FROM ]] || die "the --smtp options also need --smtp-host"
+            return 0
+        fi
+        [[ -z $SMTP_USERNAME || -n $SMTP_PASSWORD ]] || die "set CALAGOPUS_SMTP_PASSWORD for the mail server"
+        finish_smtp_settings
+        command -v curl >/dev/null || return 0
+        problem=$(smtp_problem)
+        [[ -z $problem ]] || warn "Mail may not work: $problem"
+        return 0
+    fi
+    while true; do
+        default=${PREVIOUS[smtp_host]:--}
+        while [[ -z $SMTP_HOST ]]; do
+            read_terminal -r -p "Mail server (SMTP) for the Panel's emails, e.g., smtp.example.com (- for none) [$default]: " SMTP_HOST
+            answer=${SMTP_HOST:-$default}
+            SMTP_HOST=$(normalize_smtp_host "$answer")
+            if valid_smtp_host "$SMTP_HOST"; then
+                SMTP_PORT=${SMTP_PORT:-$(smtp_host_port "$answer")}
+                break
+            fi
+            warn "Enter the address of a mail server, or - for none."
+            SMTP_HOST=""
+        done
+        [[ $SMTP_HOST != "none" ]] || return 0
+        default=${PREVIOUS[smtp_port]:-587}
+        while [[ -z $SMTP_PORT ]]; do
+            read_terminal -r -p "Port of the mail server [$default]: " SMTP_PORT
+            SMTP_PORT=$(clean_input "$SMTP_PORT")
+            SMTP_PORT=${SMTP_PORT:-$default}
+            valid_port "$SMTP_PORT" && break
+            warn "Enter a number from 1 to 65535."
+            SMTP_PORT=""
+        done
+        if [[ -z $SMTP_SECURITY ]]; then
+            default=$(default_smtp_security "$SMTP_PORT")
+            [[ $SMTP_PORT != "${PREVIOUS[smtp_port]:-}" ]] || default=${PREVIOUS[smtp_security]:-$default}
+            printf 'Encryption:\n  1) STARTTLS (usual for port 587)\n  2) TLS (usual for port 465)\n  3) None\n'
+            case "$default" in starttls) default=1 ;; tls) default=2 ;; none) default=3 ;; esac
+            while true; do
+                read_terminal -r -p "Selection [$default]: " answer
+                answer=$(clean_input "$answer")
+                SMTP_SECURITY=$(normalize_smtp_security "${answer:-$default}")
+                valid_smtp_security "$SMTP_SECURITY" && break
+                warn "Choose 1, 2 or 3."
+            done
+        fi
+        if [[ -z $SMTP_USERNAME ]]; then
+            default=${PREVIOUS[smtp_username]:--}
+            while true; do
+                read_terminal -r -p "Username for the mail server (- for none) [$default]: " answer
+                SMTP_USERNAME=$(clean_input "$answer")
+                SMTP_USERNAME=${SMTP_USERNAME:-$default}
+                valid_smtp_username "$SMTP_USERNAME" && break
+                warn "The username must contain 1-255 characters."
+            done
+            [[ $SMTP_USERNAME != "-" ]] || SMTP_USERNAME=""
+        fi
+        if [[ -n $SMTP_USERNAME ]]; then ask_smtp_password; fi
+        default=${PREVIOUS[smtp_from]:-$(default_smtp_from)}
+        while [[ -z $SMTP_FROM ]]; do
+            read_terminal -r -p "Address the emails come from [$default]: " SMTP_FROM
+            SMTP_FROM=$(normalize_admin_email "${SMTP_FROM:-$default}")
+            valid_admin_email "$SMTP_FROM" && break
+            warn "Enter a valid email address, e.g., noreply@example.com."
+            SMTP_FROM=""
+        done
+        # It is tested again after the installation.
+        command -v curl >/dev/null || return 0
+        info "Checking the mail server"
+        problem=$(smtp_problem)
+        if [[ -z $problem ]]; then
+            success "The mail server answered"
+            return 0
+        fi
+        warn "Mail may not work: $problem"
+        confirm_default_yes "Change the mail settings?" || return 0
+        remember_smtp
+    done
+}
+
+ask_smtp_password() {
+    while [[ -z $SMTP_PASSWORD ]]; do
+        read_password_masked "Password for the mail server${PREVIOUS[smtp_password]:+ (press Enter to keep the current one)}: " SMTP_PASSWORD
+        SMTP_PASSWORD=${SMTP_PASSWORD:-${PREVIOUS[smtp_password]:-}}
+        [[ -n $SMTP_PASSWORD ]] || warn "Enter the password."
+    done
+}
+
+# Keep the mail answers as defaults and ask again.
+remember_smtp() {
+    if [[ $SMTP_HOST == "none" ]]; then
+        PREVIOUS[smtp_host]="-"
+    elif [[ -n $SMTP_HOST ]]; then
+        PREVIOUS[smtp_host]=$SMTP_HOST
+        PREVIOUS[smtp_port]=$SMTP_PORT
+        PREVIOUS[smtp_security]=$SMTP_SECURITY
+        PREVIOUS[smtp_username]=${SMTP_USERNAME:--}
+        PREVIOUS[smtp_password]=$SMTP_PASSWORD
+        PREVIOUS[smtp_from]=$SMTP_FROM
+    fi
+    SMTP_HOST="" SMTP_PORT="" SMTP_SECURITY="" SMTP_USERNAME="" SMTP_PASSWORD="" SMTP_FROM=""
+}
+
+prompt_two_factor() {
+    $ASKED_INTERACTIVELY && has_terminal && [[ -z $REQUIRE_2FA ]] || return 0
+    if confirm_default "Must administrators use two-factor authentication? You set it up at your first login" "${PREVIOUS[require_2fa]:-yes}"; then
+        REQUIRE_2FA="yes"
+    else
+        REQUIRE_2FA="no"
+    fi
+}
+
 # The Panel's request for creating the game ports.
 game_ports_json() {
     jq -n --arg ports "$GAME_PORTS" --arg address "${GAME_ADDRESS:-$PUBLIC_IP}" \
@@ -1245,10 +1549,21 @@ write_config() {
             printf 'ADMIN_LAST_NAME=%q\n' "$ADMIN_LAST_NAME"
             printf 'EGG_REPOS=%q\n' "$EGG_REPOS"
             printf 'EGGS=%q\n' "$EGGS"
+            printf 'REQUIRE_2FA=%q\n' "$REQUIRE_2FA"
+            if [[ -n $SMTP_HOST && $SMTP_HOST != "none" ]]; then
+                printf 'SMTP_HOST=%q\n' "$SMTP_HOST"
+                printf 'SMTP_PORT=%q\n' "$SMTP_PORT"
+                printf 'SMTP_SECURITY=%q\n' "$SMTP_SECURITY"
+                printf 'SMTP_USERNAME=%q\n' "$SMTP_USERNAME"
+                printf 'SMTP_FROM=%q\n' "$SMTP_FROM"
+            fi
         elif [[ -n $PANEL_URL ]]; then
             printf 'PANEL_URL=%q\n' "$PANEL_URL"
             printf 'NODE_NAME=%q\n' "$NODE_NAME"
             printf 'NODE_LOCATION=%q\n' "$NODE_LOCATION"
+        fi
+        if [[ $DEPLOYMENT_MODE != "panel" ]]; then
+            printf 'SFTP_PORT=%q\n' "${SFTP_PORT:-2022}"
         fi
         if [[ -n $MEMORY_PERCENT || -n $DISK_PERCENT ]]; then
             printf 'MEMORY_PERCENT=%q\n' "$MEMORY_PERCENT"
@@ -1268,7 +1583,11 @@ load_config() {
     local new_panel_url=$PANEL_URL new_node_name=$NODE_NAME new_node_location=$NODE_LOCATION
     local new_memory_percent=$MEMORY_PERCENT new_disk_percent=$DISK_PERCENT
     local new_game_ports=$GAME_PORTS new_game_address=$GAME_ADDRESS
-    local new_egg_repos=$EGG_REPOS new_eggs=$EGGS
+    local new_egg_repos=$EGG_REPOS new_eggs=$EGGS new_sftp_port=$SFTP_PORT new_require_2fa=$REQUIRE_2FA
+    local new_smtp_host=$SMTP_HOST new_smtp_port=$SMTP_PORT new_smtp_security=$SMTP_SECURITY
+    local new_smtp_username=$SMTP_USERNAME new_smtp_from=$SMTP_FROM
+    # These can be missing from the file.
+    SFTP_PORT="" REQUIRE_2FA="" SMTP_HOST="" SMTP_PORT="" SMTP_SECURITY="" SMTP_USERNAME="" SMTP_FROM=""
     # Values are validated before this root-only file is written.
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
@@ -1281,6 +1600,19 @@ load_config() {
     GAME_ADDRESS=${new_game_address:-$GAME_ADDRESS}
     EGG_REPOS=${new_egg_repos:-$EGG_REPOS}
     EGGS=${new_eggs:-$EGGS}
+    if [[ $(cat "$STATE_FILE" 2>/dev/null || true) == @(admin-created|published) ]]; then
+        [[ -z $new_require_2fa$new_smtp_host$new_smtp_port$new_smtp_security$new_smtp_username$new_smtp_from ]] \
+            || warn "The Panel is already set up; change mail and two-factor authentication there under Admin > Settings"
+    else
+        # A new port may need another encryption.
+        [[ -z $new_smtp_port ]] || SMTP_SECURITY=""
+        REQUIRE_2FA=${new_require_2fa:-$REQUIRE_2FA}
+        SMTP_HOST=${new_smtp_host:-$SMTP_HOST}
+        SMTP_PORT=${new_smtp_port:-$SMTP_PORT}
+        SMTP_SECURITY=${new_smtp_security:-$SMTP_SECURITY}
+        SMTP_USERNAME=${new_smtp_username:-$SMTP_USERNAME}
+        SMTP_FROM=${new_smtp_from:-$SMTP_FROM}
+    fi
     DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-aio}
     IMAGE_VARIANT=${IMAGE_VARIANT:-basic}
     if [[ $DEPLOYMENT_MODE == "wings" && -z $WINGS_ACCESS_MODE ]]; then
@@ -1291,6 +1623,11 @@ load_config() {
         check_egg_options
     fi
     set_install_paths
+    if [[ -n $new_sftp_port && $new_sftp_port != "${SFTP_PORT:-2022}" ]]; then
+        [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || die "--sftp-port applies only to new installations"
+        SFTP_PORT=$new_sftp_port
+    fi
+    [[ -z $GAME_PORTS ]] || valid_game_ports "$GAME_PORTS" || die "--game-ports must be $(game_ports_rule)"
     validate_inputs
 }
 
@@ -1517,18 +1854,18 @@ check_install_target() {
 required_ports() {
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
         if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
-            printf '%s\n' 80 443 8080 2022
+            printf '%s\n' 80 443 8080 "${SFTP_PORT:-2022}"
         else
-            printf '%s\n' 8080 2022
+            printf '%s\n' 8080 "${SFTP_PORT:-2022}"
         fi
     elif [[ $ACCESS_MODE == "domain" ]]; then
         printf '%s\n' 80 443 8000
     else
         printf '%s\n' 8000
     fi
-    # All-in-One includes Wings, which uses port 2022 for SFTP.
+    # All-in-One includes Wings, which also needs the SFTP port.
     if [[ $DEPLOYMENT_MODE == "aio" ]]; then
-        printf '%s\n' 2022
+        printf '%s\n' "${SFTP_PORT:-2022}"
     fi
 }
 
@@ -1575,6 +1912,17 @@ confirm_install() {
     fi
     if [[ -n $EGG_REPOS && $EGG_REPOS != "none" ]]; then
         limits+=$'\n'"  Eggs:         ${EGG_REPOS//,/, } (install: ${EGGS:-none})"
+    fi
+    if [[ $DEPLOYMENT_MODE != "panel" ]]; then
+        limits+=$'\n'"  SFTP port:    ${SFTP_PORT:-2022}"
+    fi
+    if [[ $DEPLOYMENT_MODE != "wings" ]]; then
+        if [[ -n $SMTP_HOST && $SMTP_HOST != "none" ]]; then
+            limits+=$'\n'"  Mail:         ${SMTP_FROM} through ${SMTP_HOST}:${SMTP_PORT}"
+        fi
+        if [[ $REQUIRE_2FA == "yes" ]]; then
+            limits+=$'\n'"  Admin 2FA:    required"
+        fi
     fi
     case "$DEPLOYMENT_MODE" in
         aio) mode_name="All-in-One (Panel + Wings)" ;;
@@ -1637,6 +1985,10 @@ start_editing() {
     if [[ -n $EGG_REPOS ]]; then PREVIOUS[egg_repos]=${EGG_REPOS/#none/-}; fi
     if [[ $EGGS == "none" ]]; then PREVIOUS[eggs]="-"; elif [[ -n $EGGS ]]; then PREVIOUS[eggs]=$EGGS; fi
     EGG_REPOS="" EGGS=""
+    if [[ -n $SFTP_PORT ]]; then PREVIOUS[sftp_port]=$SFTP_PORT; fi
+    if [[ -n $REQUIRE_2FA ]]; then PREVIOUS[require_2fa]=$REQUIRE_2FA; fi
+    SFTP_PORT="" REQUIRE_2FA=""
+    remember_smtp
     PREVIOUS[swap_size]=$SWAP_SIZE
     SWAP_SIZE=""
     # Answers that do not apply to the chosen mode are kept from earlier rounds.
@@ -1680,13 +2032,14 @@ start_editing() {
 apt_get() {
     local errors attempt=0
     errors=$(mktemp)
-    until DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 "$@" 2>"$errors"; do
-        if ((attempt >= 120)) || ! grep -q '^E: Could not get lock' "$errors"; then
+    until DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=0 "$@" 2>"$errors"; do
+        # Give up after about 30 minutes.
+        if ((attempt >= 360)) || ! grep -Eq '^E: (Could not get lock|Unable to acquire)' "$errors"; then
             cat "$errors" >&2
             rm -f "$errors"
             return 1
         fi
-        ((attempt > 0)) || info "Waiting for the system's own updates to finish" >&2
+        ((attempt > 0)) || info "Waiting for the system's own updates to finish; this can take a while" >&2
         attempt=$((attempt + 1))
         sleep 5
     done
@@ -1790,6 +2143,11 @@ install_prerequisites() {
 # Compose stacks and health checks
 # ------------------------------------------------------------------------------
 
+# Wings keeps port 2022 inside the container.
+set_sftp_port() {
+    sed -i -E "s/^([[:space:]]*- )2022:2022([[:space:]]|\$)/\1${SFTP_PORT:-2022}:2022\2/" "$1"
+}
+
 prepare_panel_stack() {
     [[ ! -e "${INSTALL_DIR}/compose.yml" ]] || die "${INSTALL_DIR}/compose.yml already exists; will not replace encryption key"
     local compose_name expected_tag deployment_label
@@ -1828,6 +2186,10 @@ prepare_panel_stack() {
         || die "downloaded Panel compose stack has unexpected service names"
     ! grep -q '^[[:space:]]*container_name:' "$downloaded" \
         || die "downloaded Panel compose stack already defines container names"
+    if [[ $DEPLOYMENT_MODE == "aio" ]]; then
+        grep -Eq '^[[:space:]]*- 2022:2022([[:space:]]|$)' "$downloaded" || die "expected SFTP port mapping was not found"
+        set_sftp_port "$downloaded"
+    fi
 
     panel_key=$(openssl rand -hex 16)
     database_password=$(openssl rand -hex 24)
@@ -1879,6 +2241,11 @@ prepare_wings_stack() {
         -e "s#TZ: \"Europe/Berlin\"#TZ: \"${timezone}\"#" \
         -e '/^  wings:$/a\    container_name: wings' \
         "$downloaded"
+    set_sftp_port "$downloaded"
+    if [[ ${SFTP_PORT:-2022} != 2022 ]]; then
+        # Pairing with the Panel's enroll command would change it inside too.
+        sed -i '/WINGS_USERNAME:/a\      CALAGOPUS_SYSTEM_SFTP_BIND_PORT: "2022"' "$downloaded"
+    fi
     if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
         sed -i 's/^[[:space:]]*- 8080:8080[[:space:]]*$/      - 127.0.0.1:8080:8080/' "$downloaded"
     fi
@@ -1982,12 +2349,13 @@ set_up_integrated_node() {
     disk=$(node_disk_mib)
     uuid=$(curl -sS --max-time 15 -b "$cookie_jar" "$api" \
         | jq -r 'if .nodes.total == 1 then .nodes.data[0].uuid else empty end' || true)
-    if [[ -n $uuid ]] && printf '{"memory": %s, "disk": %s, "sftp_host": "%s"}' "$memory" "$disk" "${GAME_ADDRESS:-$PUBLIC_IP}" \
+    if [[ -n $uuid ]] && printf '{"memory": %s, "disk": %s, "sftp_host": "%s", "sftp_port": %s}' \
+        "$memory" "$disk" "${GAME_ADDRESS:-$PUBLIC_IP}" "${SFTP_PORT:-2022}" \
         | curl -fsS --max-time 15 -o /dev/null -b "$cookie_jar" -X PATCH \
             -H 'Content-Type: application/json' --data-binary @- "${api}/${uuid}"; then
         success "Game servers can use $memory MiB memory and $disk MiB disk"
     else
-        warn "Could not set the memory, disk and SFTP address; set them in the Panel under Admin > Nodes"
+        warn "Could not set the memory, disk, SFTP address and port; set them in the Panel under Admin > Nodes"
     fi
     [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || return 0
     if [[ -n $uuid ]] && game_ports_json | curl -fsS --max-time 30 -o /dev/null -b "$cookie_jar" \
@@ -1995,6 +2363,73 @@ set_up_integrated_node() {
         report_game_ports
     else
         warn "Could not create the game ports; create them in the Panel under Admin > Nodes > Allocations"
+    fi
+}
+
+# The Panel's request for the mail settings.
+mail_json() {
+    local mode="start_tls" helo=""
+    case "$SMTP_SECURITY" in
+        tls) mode="implicit_tls" ;;
+        none) mode="none" ;;
+    esac
+    [[ $ACCESS_MODE != "domain" ]] || helo=$DOMAIN
+    printf '%s\0' "$SMTP_HOST" "$SMTP_PORT" "$SMTP_USERNAME" "$SMTP_PASSWORD" "$mode" "$helo" "$SMTP_FROM" \
+        | jq -Rs '
+            def optional: if . == "" then null else . end;
+            split("\u0000") as $value |
+            {mail_mode: {
+                type: "smtp", host: $value[0], port: ($value[1] | tonumber),
+                username: ($value[2] | optional), password: ($value[3] | optional),
+                tls_mode: $value[4], skip_cert_validation: false, helo_domain: ($value[5] | optional),
+                from_address: $value[6], from_name: "Calagopus"
+            }}
+        '
+}
+
+# settings_api COOKIE_JAR METHOD PATH: send the JSON from stdin, and print the Panel's error if it fails.
+settings_api() {
+    local output status
+    output=$(curl -sS --max-time 25 -b "$1" -X "$2" -w '\n%{http_code}' -H 'Content-Type: application/json' \
+        --data-binary @- "http://127.0.0.1:8000/api/admin$3" 2>&1 || true)
+    status=${output##*$'\n'}
+    [[ $status != "200" ]] || return 0
+    output=${output%$'\n'*}
+    jq -er '.errors | join(", ")' <<< "$output" 2>/dev/null || printf 'HTTP %s' "$status"
+    return 1
+}
+
+# Save the mail settings and send a test email. The installation continues if this fails.
+set_up_mail() {
+    local cookie_jar=$1 problem
+    [[ -n $SMTP_HOST && $SMTP_HOST != "none" ]] || return 0
+    if [[ -n $SMTP_USERNAME && -z $SMTP_PASSWORD ]]; then
+        warn "CALAGOPUS_SMTP_PASSWORD is not set, so mail was not set up; do it in the Panel under Admin > Settings > Mail"
+        return 0
+    fi
+    info "Setting up mail and sending a test email to $ADMIN_EMAIL"
+    if ! problem=$(mail_json | settings_api "$cookie_jar" PUT /settings); then
+        warn "Could not save the mail settings: $problem"
+    elif ! problem=$(jq -n --arg email "$ADMIN_EMAIL" '{email: $email}' | settings_api "$cookie_jar" POST /system/email/test); then
+        warn "The mail settings were saved, but the test failed: $problem"
+    else
+        success "The mail server accepted the test email; check the inbox of $ADMIN_EMAIL"
+        return 0
+    fi
+    warn "Correct the mail settings in the Panel under Admin > Settings > Mail"
+}
+
+# This must come last: the Panel then refuses other requests until the administrator has set it up.
+require_two_factor() {
+    local cookie_jar=$1 problem
+    [[ $REQUIRE_2FA == "yes" ]] || return 0
+    if problem=$(settings_api "$cookie_jar" PUT /settings <<< '{"app": {"two_factor_requirement": "admins"}}'); then
+        success "Administrators must use two-factor authentication; the Panel asks you to set it up at your first login"
+    else
+        REQUIRE_2FA="no"
+        sed -i 's/^REQUIRE_2FA=.*/REQUIRE_2FA=no/' "$CONFIG_FILE"
+        warn "Could not require two-factor authentication: $problem"
+        warn "Turn it on in the Panel under Admin > Settings > Application"
     fi
 }
 
@@ -2145,6 +2580,11 @@ bootstrap_admin() {
     [[ $state != "published" && $state != "admin-created" ]] || return 0
 
     prompt_admin_inputs
+    if [[ -n $SMTP_HOST && $SMTP_HOST != "none" ]]; then
+        finish_smtp_settings
+        # The password is not saved, so --finish has to ask for it again.
+        if [[ -n $SMTP_USERNAME ]] && has_terminal; then ask_smtp_password; fi
+    fi
     command -v jq >/dev/null || {
         info "Installing jq for secure administrator bootstrap"
         apt_get update
@@ -2199,11 +2639,17 @@ bootstrap_admin() {
         -X PUT -H 'Content-Type: application/json' \
         --data-binary @- http://127.0.0.1:8000/api/admin/settings || true)
     unset settings_payload ADMIN_PASSWORD
-    [[ $http_status == "200" ]] \
-        || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
-
-    [[ $DEPLOYMENT_MODE != "aio" ]] || set_up_integrated_node "$cookie_jar"
-    set_up_eggs "$cookie_jar"
+    if [[ $http_status == "403" ]] && grep -q 'two-factor authentication required' "$response_file"; then
+        info "The Panel was already set up before the installation was interrupted"
+    else
+        [[ $http_status == "200" ]] \
+            || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
+        [[ $DEPLOYMENT_MODE != "aio" ]] || set_up_integrated_node "$cookie_jar"
+        set_up_eggs "$cookie_jar"
+        set_up_mail "$cookie_jar"
+        require_two_factor "$cookie_jar"
+    fi
+    SMTP_PASSWORD=""
 
     status=$(admin_database_status)
     [[ ${status%%|*} == "admin" ]] || die "the initial account was not stored as an administrator"
@@ -2411,7 +2857,7 @@ configure_ufw() {
     grep -q '^Status: active' <<< "$(ufw status)" || return 0
     info "Adding required rules to the active UFW firewall"
     if [[ $DEPLOYMENT_MODE == "wings" ]]; then
-        ufw allow 2022/tcp
+        ufw allow "${SFTP_PORT:-2022}/tcp"
         if [[ $WINGS_ACCESS_MODE == "caddy" ]]; then
             ufw allow 80/tcp
             ufw allow 443/tcp
@@ -2425,7 +2871,7 @@ configure_ufw() {
         ufw allow 8000/tcp
     fi
     if [[ $DEPLOYMENT_MODE == "aio" ]]; then
-        ufw allow 2022/tcp
+        ufw allow "${SFTP_PORT:-2022}/tcp"
     fi
 }
 
@@ -2536,7 +2982,7 @@ wings_panel_address() {
 sftp_responds() {
     local attempts=$1 attempt greeting
     for ((attempt = 1; attempt <= attempts; attempt++)); do
-        greeting=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2022 && head -c 4 <&3' 2>/dev/null || true)
+        greeting=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" && head -c 4 <&3' _ "${SFTP_PORT:-2022}" 2>/dev/null || true)
         [[ $greeting != "SSH-" ]] || return 0
         ((attempt == attempts)) || sleep 2
     done
@@ -2605,9 +3051,9 @@ check_panel() {
 
 check_sftp() {
     if sftp_responds "$1"; then
-        success "SFTP is responding on port 2022"
+        success "SFTP is responding on port ${SFTP_PORT:-2022}"
     else
-        check_failed "SFTP is not responding on port 2022"
+        check_failed "SFTP is not responding on port ${SFTP_PORT:-2022}"
     fi
 }
 
@@ -2905,12 +3351,11 @@ find_node() {
 reuse_node() {
     local uuid=$1 limits
     info "Using the node that already has the address $(wings_node_url)"
-    [[ -n $MEMORY_PERCENT || -n $DISK_PERCENT ]] || return 0
     # Change only the limits that were chosen.
     limits=$(jq -n --arg memory "${MEMORY_PERCENT:+$(node_memory_mib)}" --arg disk "${DISK_PERCENT:+$(node_disk_mib)}" \
-        '{memory: $memory, disk: $disk} | map_values(select(. != "") | tonumber)') || return 1
+        --arg port "${SFTP_PORT:-2022}" '{memory: $memory, disk: $disk, sftp_port: $port} | map_values(select(. != "") | tonumber)') || return 1
     panel_api PATCH "/api/admin/nodes/${uuid}" "$limits" \
-        || { warn "Could not set the node's limits: $(panel_problem)"; return 1; }
+        || { warn "Could not update the node: $(panel_problem)"; return 1; }
 }
 
 # Create this server's node in the Panel and print its UUID.
@@ -2920,8 +3365,8 @@ create_node() {
     memory=$(node_memory_mib)
     disk=$(node_disk_mib)
     node=$(jq -n --arg location "$location" --arg name "$NODE_NAME" --arg url "$url" \
-        --argjson memory "$memory" --argjson disk "$disk" \
-        '{location_uuid: $location, name: $name, url: $url, sftp_port: 2022, memory: $memory, disk: $disk,
+        --argjson memory "$memory" --argjson disk "$disk" --argjson port "${SFTP_PORT:-2022}" \
+        '{location_uuid: $location, name: $name, url: $url, sftp_port: $port, memory: $memory, disk: $disk,
           deployment_enabled: true, maintenance_enabled: false}') || return 1
     if ! panel_api POST /api/admin/nodes "$node"; then
         if [[ $PANEL_STATUS == "409" ]]; then
@@ -3255,7 +3700,7 @@ update_installation() {
 # ------------------------------------------------------------------------------
 
 print_panel_summary() {
-    local panel_url deployment_name variant_name
+    local panel_url deployment_name variant_name notes=""
     if [[ $ACCESS_MODE == "domain" ]]; then
         panel_url="https://${DOMAIN}"
     else
@@ -3263,6 +3708,8 @@ print_panel_summary() {
     fi
     [[ $DEPLOYMENT_MODE == "aio" ]] && deployment_name="All-in-One Panel + Wings" || deployment_name="standalone Panel"
     [[ $IMAGE_VARIANT == "heavy" ]] && variant_name="Heavy (extensions enabled)" || variant_name="Basic (no extension builds)"
+    [[ $DEPLOYMENT_MODE != "aio" ]] || notes+=$'\n'"${GREEN}SFTP port:${RESET}    ${SFTP_PORT:-2022}"
+    [[ $REQUIRE_2FA != "yes" ]] || notes+=$'\n'"${GREEN}First login:${RESET}  Set up two-factor authentication with an authenticator app"
 
     cat <<EOF
 
@@ -3271,7 +3718,7 @@ ${GREEN}${BOLD}Calagopus - ${deployment_name}, has finished installing.${RESET}
 
 ${GREEN}Panel:${RESET}        ${panel_url}
 ${GREEN}Install dir:${RESET}  ${INSTALL_DIR}
-${GREEN}Image:${RESET}        ${variant_name}
+${GREEN}Image:${RESET}        ${variant_name}${notes}
 
 ${GREEN}Useful commands:${RESET}
   cd ${INSTALL_DIR} && docker compose ps
@@ -3305,6 +3752,7 @@ ${GREEN}${BOLD}Calagopus - Standalone Wings, has finished installing.${RESET}
 ${GREEN}Panel node URL:${RESET}  ${node_address}
 ${GREEN}Public access:${RESET}   ${access_note}
 ${GREEN}${pairing_label}${RESET}    ${pairing_value}
+${GREEN}SFTP port:${RESET}       ${SFTP_PORT:-2022}
 ${GREEN}Install dir:${RESET}     ${INSTALL_DIR}
 
 ${GREEN}Useful commands:${RESET}
@@ -3515,6 +3963,7 @@ main() {
         check_host
         [[ ! -e $CONFIG_FILE ]] || die "an installation is already staged; use --finish instead"
         prompt_inputs
+        prompt_sftp_port
         if [[ $DEPLOYMENT_MODE == "wings" ]]; then
             prompt_pairing_inputs
         else
@@ -3524,6 +3973,8 @@ main() {
                 prompt_game_ports
             fi
             prompt_eggs
+            prompt_mail
+            prompt_two_factor
         fi
         prompt_swap
         check_install_target

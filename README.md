@@ -40,8 +40,9 @@ The installer asks which one you want. For Panel images, Wings access, and conve
 - Automatic first-administrator creation with public registration left disabled
 - [Safe resume](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
 - [Automatic pairing](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) of standalone Wings with the Panel
-- [Memory, disk, swap, and game ports](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) set up for you
+- [Memory, disk, swap, game ports, and SFTP port](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) set up for you
 - [Egg collections and eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) added during installation
+- [Outgoing mail and two-factor authentication](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) for the Panel
 - [Updates](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#update-an-existing-installation) with automatic backup and rollback
 - [Health checks](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#check-an-installation) for the Panel, Wings, HTTPS, and SFTP
 
@@ -54,8 +55,9 @@ For more advanced setups, see the [wiki](https://github.com/LapisDevelop/Calagop
 | [Installation choices](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Installation-choices) | Deployment modes, Panel images, and Wings access |
 | [Unattended installation](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Unattended-installation) | Example commands without prompts |
 | [Pair Wings with the Panel](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) | Automatic pairing, and the API key it needs |
-| [Server resources](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) | Memory and disk limits, swap, and game server ports |
+| [Server resources](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) | Memory and disk limits, swap, game server ports, and the SFTP port |
 | [Eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) | Egg collections, and installing eggs |
+| [Panel settings](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) | Outgoing mail, and two-factor authentication |
 | [Update and maintain](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) | Update, check, resume, or switch to Heavy |
 | [Planned improvements](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Planned-improvements) | What is done and what may come next |
 

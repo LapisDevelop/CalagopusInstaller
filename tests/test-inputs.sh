@@ -177,6 +177,84 @@ becomes normalize_game_address 203.0.113.010 203.0.113.10
 accepts valid_game_address 203.0.113.10 play.example.com
 rejects valid_game_address '' localhost 256.1.1.1 'a b.example.com'
 
+# --- SFTP port ---
+accepts valid_sftp_port 1024 2022 2222 65535
+rejects valid_sftp_port '' 0 22 1023 2019 8000 8080 65536 02222 -1 abc '22 22' 2222x $'2222\n1'
+SFTP_PORT=2222
+accepts valid_game_ports 2022 2000-2018
+rejects valid_game_ports 2222 2200-2300
+SFTP_PORT=""
+
+# --- Mail ---
+for value in smtp.example.com smtps://Smtp.Example.com:465 ' "smtp.example.com" ' smtp.example.com:587; do
+    becomes normalize_smtp_host "$value" smtp.example.com
+done
+for value in - none No; do becomes normalize_smtp_host "$value" none; done
+accepts valid_smtp_host none smtp.example.com 203.0.113.10
+rejects valid_smtp_host '' localhost 256.1.1.1 'a b.example.com' 'smtp.example.com;id'
+becomes smtp_host_port smtp.example.com ''
+becomes smtp_host_port ' smtps://smtp.example.com:465/ ' 465
+becomes smtp_host_port smtp.example.com:99999 ''
+accepts valid_port 1 25 465 587 65535
+rejects valid_port '' 0 65536 99999 0587 -1 abc '5 87'
+for value in 1 '1)' STARTTLS start_tls; do becomes normalize_smtp_security "$value" starttls; done
+for value in 2 tls SSL 'SSL/TLS'; do becomes normalize_smtp_security "$value" tls; done
+for value in 3 none - no; do becomes normalize_smtp_security "$value" none; done
+accepts valid_smtp_security starttls tls none
+rejects valid_smtp_security '' 4 plain
+accepts valid_smtp_username user user@example.com 'a:b "c"' "$(repeat a 255)"
+rejects valid_smtp_username '' "$(repeat a 256)" $'a\nb'
+becomes default_smtp_security 465 tls
+becomes default_smtp_security 587 starttls
+# sender USERNAME DOMAIN EXPECTED
+sender() {
+    SMTP_USERNAME=$1 DOMAIN=$2 ADMIN_EMAIL=admin@example.com
+    becomes default_smtp_from '' "$3"
+    SMTP_USERNAME="" DOMAIN="" ADMIN_EMAIL=""
+}
+sender mail@example.com panel.example.com mail@example.com
+sender apikey panel.example.com noreply@panel.example.com
+sender '' '' admin@example.com
+
+SMTP_HOST=nonesuch.example.com; remember_smtp
+[[ ${PREVIOUS[smtp_host]} == nonesuch.example.com ]] && ok=true || ok=false
+report $ok 'a mail server starting with "none" should be kept'
+SMTP_HOST=none; remember_smtp
+[[ ${PREVIOUS[smtp_host]} == - ]] && ok=true || ok=false
+report $ok 'no mail server should be kept as -'
+PREVIOUS=()
+
+# --- Saved settings of an unfinished or finished installation ---
+# loads STATE SAVED_SETTINGS VARIABLE EXPECTED OPTIONS...
+loads() {
+    local state=$1 saved=$2 variable=$3 expected=$4 actual ok=false directory
+    shift 4
+    directory=$(mktemp -d)
+    printf '%s\n' "$state" > "$directory/state"
+    printf 'DEPLOYMENT_MODE=aio\nIMAGE_VARIANT=basic\nACCESS_MODE=ip\nPUBLIC_IP=203.0.113.10\n%s\n' "$saved" > "$directory/conf"
+    touch "$directory/compose.yml"
+    actual=$(
+        set_install_paths() { INSTALL_DIR=$directory CONFIG_FILE=$directory/conf STATE_FILE=$directory/state; }
+        set_install_paths
+        parse_options "$@"
+        load_config 2>&1
+        printf '%s' "${!variable}"
+    )
+    [[ $actual == *"$expected" && ( -n $expected || -z $actual ) ]] && ok=true
+    report $ok "$(printf 'loading %q with %s gave %q, expected %q' "$saved" "$*" "$actual" "$expected")"
+    rm -rf "$directory"
+}
+loads published '' SFTP_PORT ''
+loads published 'SFTP_PORT=2222' SFTP_PORT 2222
+loads published '' SFTP_PORT 'only to new installations' --sftp-port 3000
+loads published 'SFTP_PORT=2222' SFTP_PORT 'only to new installations' --sftp-port 2022
+loads published 'REQUIRE_2FA=no' REQUIRE_2FA $'Admin > Settings\nno' --require-2fa
+loads published '' REQUIRE_2FA $'Admin > Settings' --require-2fa
+loads private 'REQUIRE_2FA=no' REQUIRE_2FA yes --require-2fa
+loads private $'SMTP_PORT=587\nSMTP_SECURITY=starttls' SMTP_SECURITY '' --smtp-port 465
+loads private $'SMTP_PORT=587\nSMTP_SECURITY=starttls' SMTP_SECURITY starttls
+loads private 'SFTP_PORT=2222' GAME_PORTS 'without 2019, 2222, 8000 and 8080, e.g., 25565-25600,30000' --game-ports 2222
+
 # --- Eggs ---
 all_eggs=${EGG_COLLECTIONS// /,}
 for value in 1 '1)' games Game ' "Games" '; do becomes normalize_egg_repos "$value" games; done
@@ -255,13 +333,23 @@ option_sets MEMORY_PERCENT 80 --memory-percent 80%
 option_sets DISK_PERCENT 70 --disk-percent ' 70 '
 option_sets GAME_PORTS 25565-25600,30000 --game-ports '25565 - 25600, 30000'
 option_sets GAME_ADDRESS play.example.com --game-address Play.Example.com
+option_sets SFTP_PORT 2222 --sftp-port ' 2222 '
+option_sets GAME_PORTS 2022 --game-ports 2022 --sftp-port 2222
+option_sets SMTP_HOST smtp.example.com --smtp-host smtp://smtp.example.com:587
+option_sets SMTP_PORT 465 --smtp-port 465
+option_sets SMTP_PORT 465 --smtp-host smtp.example.com:465
+option_sets SMTP_PORT 2525 --smtp-port 2525 --smtp-host smtp.example.com:465
+option_sets SMTP_SECURITY tls --smtp-security SSL
+option_sets SMTP_USERNAME user@example.com --smtp-username user@example.com
+option_sets SMTP_FROM noreply@example.com --smtp-from '<noreply@Example.com>'
+option_sets REQUIRE_2FA yes --require-2fa
 option_sets SWAP_SIZE 2 --swap-size 2GB
 option_sets EGG_REPOS games,generic --egg-repos 'Games, generic'
 option_sets EGGS Paper,Velocity --eggs 'Paper, Velocity'
 option_sets ADMIN_EMAIL admin@example.com --admin-email mailto:admin@Example.com
 for option in --domain --mode --public-ip --admin-username --admin-email --admin-first-name --admin-last-name \
     --panel-url --node-name --location --memory-percent --disk-percent --game-ports --game-address --swap-size \
-    --egg-repos --eggs; do
+    --egg-repos --eggs --sftp-port --smtp-host --smtp-port --smtp-security --smtp-username --smtp-from; do
     option_error "$option requires" "$option"
 done
 option_error 'unknown option' --nope
@@ -275,6 +363,13 @@ option_error 'from 1 to 100' --memory-percent 0
 option_error 'from 1 to 100' --disk-percent 101
 option_error 'from 1024 to 65535' --game-ports 80
 option_error 'without 2019, 2022, 8000 and 8080' --game-ports 8000-8100
+option_error 'without 2019, 2222' --game-ports 2222 --sftp-port 2222
+option_error 'from 1024 to 65535' --sftp-port 22
+option_error 'invalid mail server' --smtp-host localhost
+option_error 'from 1 to 65535' --smtp-port 0
+option_error 'starttls, tls or none' --smtp-security maybe
+option_error '1-255 characters' --smtp-username ''
+option_error 'invalid sender address' --smtp-from example.com
 option_error 'invalid game address' --game-address localhost
 option_error 'from 0 to 64' --swap-size 65
 option_error 'must be all, none' --egg-repos minecraft
