@@ -41,7 +41,8 @@ The installer asks which one you want. For Panel images, Wings access, and conve
 - [Safe resume](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain#resume-an-interrupted-installation), encryption-key preservation, and Heavy-conversion rollback
 - [Automatic pairing](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) of standalone Wings with the Panel
 - [Memory, disk, swap, game ports, and SFTP port](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) set up for you
-- [Egg collections and eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) added during installation
+- [Egg collections and eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) added during installation, and a quick [test server](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Test-server) to check that everything works
+- [MariaDB](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Game-server-databases) for the databases of game servers, reachable from the internet or private
 - [Outgoing mail and two-factor authentication](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) for the Panel
 - [Panel backups and restore](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups#panel-backups), and local or S3 storage for [game server backups](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups#game-server-backups)
 - A [menu](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) for updates, checks, backups and more when you run the installer again
@@ -59,6 +60,8 @@ For more advanced setups, see the [wiki](https://github.com/LapisDevelop/Calagop
 | [Pair Wings with the Panel](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Pair-Wings-with-the-Panel) | Automatic pairing, and the API key it needs |
 | [Server resources](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Server-resources) | Memory and disk limits, swap, game server ports, and the SFTP port |
 | [Eggs](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Eggs) | Egg collections, and installing eggs |
+| [Test server](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Test-server) | Creating a quick game server to check that the node works |
+| [Game server databases](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Game-server-databases) | Installing MariaDB for plugins and apps that need a database |
 | [Panel settings](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Panel-settings) | Outgoing mail, and two-factor authentication |
 | [Backups](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Backups) | Storage for game server backups, and backing up or restoring the Panel |
 | [Update and maintain](https://github.com/LapisDevelop/CalagopusInstaller/wiki/Update-and-maintain) | Update, check, resume, or switch to Heavy |

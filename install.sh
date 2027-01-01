@@ -18,6 +18,7 @@ export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 # Installation paths and upstream files.
 readonly PANEL_INSTALL_DIR="/opt/calagopus-panel"
 readonly WINGS_INSTALL_DIR="/opt/calagopus-wings"
+readonly DATABASE_INSTALL_DIR="/opt/calagopus-database"
 readonly PANEL_COMPOSE_BASE_URL="https://raw.githubusercontent.com/calagopus/panel/refs/heads/main"
 readonly WINGS_COMPOSE_URL="https://raw.githubusercontent.com/calagopus/wings/refs/heads/main/compose.local.yml"
 
@@ -91,6 +92,18 @@ ASSUME_YES=false
 # Egg collections to add to the Panel ("none" to skip) and eggs to install from them.
 EGG_REPOS=""
 EGGS=""
+# "yes" to install MariaDB for the databases of game servers.
+DATABASE_HOST=""
+# "public" if these databases can be reached from the internet, otherwise "local".
+DATABASE_ACCESS=""
+# Egg of the test server ("none" to skip), its name, its CPU limit in % of one core (0 for none),
+# and its memory and disk in MiB.
+TEST_SERVER=""
+SERVER_NAME=""
+SERVER_CPU=""
+SERVER_MEMORY=""
+SERVER_DISK=""
+TEST_SERVER_ADDRESS=""
 # Swap in GiB: 0 for none, empty to change nothing.
 SWAP_SIZE=""
 ASKED_INTERACTIVELY=false
@@ -251,7 +264,8 @@ Options:
   --admin-first-name NAME Optional administrator first name
   --admin-last-name NAME  Optional administrator last name
   --finish                Resume an interrupted install (and Panel publish step)
-  --update                Update an installed Panel or Wings; rolls back on failure
+  --update                Update an installed Panel or Wings, with its MariaDB and Caddy;
+                          rolls back on failure
   --check                 Check the health of an installed Panel or Wings
   --pair                  Pair an installed standalone Wings with the Panel
   --panel-url URL         Panel to pair Wings with (Wings only)
@@ -265,6 +279,15 @@ Options:
   --egg-repos LIST        Egg collections to add, e.g., games,pelican-minecraft, or all;
                           also takes the https address of any Git repository with eggs
   --eggs NAMES            Eggs to install, e.g., "Paper, Velocity", or all
+  --database-host         Install MariaDB for the databases of game servers, reachable from
+                          the internet (AIO only)
+  --private-database      The same, but only reachable from this server
+  --test-server EGG       Create a quick test server with one of the --eggs, to check that game
+                          servers work on this node (AIO only)
+  --server-name NAME      Name of the test server (default: the egg and "test server")
+  --server-cpu PERCENT    Its CPU limit, where 100 is one core (default: 0, no limit)
+  --server-memory SIZE    Its memory, e.g., 2G or 1536M (default: 4G, or all of a smaller node)
+  --server-disk SIZE      Its disk, e.g., 10G (default: 10G, or all of a smaller node)
   --smtp-host HOST        Mail server the Panel sends email through
   --smtp-port PORT        Port of the mail server (default: 587)
   --smtp-security TYPE    starttls, tls or none (default: tls on port 465, else starttls)
@@ -457,6 +480,33 @@ parse_options() {
                 EGGS=$(normalize_eggs "$2")
                 valid_eggs "$EGGS" || die "--eggs must be egg names separated by commas, all or none"
                 shift 2 ;;
+            --database-host) DATABASE_HOST="yes"; DATABASE_ACCESS=${DATABASE_ACCESS:-public}; shift ;;
+            --private-database) DATABASE_HOST="yes"; DATABASE_ACCESS="local"; shift ;;
+            --test-server)
+                (($# >= 2)) || die "--test-server requires an egg name"
+                TEST_SERVER=$(normalize_eggs "$2")
+                valid_test_server "$TEST_SERVER" || die "--test-server must be the name of one egg"
+                shift 2 ;;
+            --server-name)
+                (($# >= 2)) || die "--server-name requires a name"
+                SERVER_NAME=$(clean_input "$2")
+                valid_panel_name "$SERVER_NAME" || die "the server name must contain 3-255 characters on one line"
+                shift 2 ;;
+            --server-cpu)
+                (($# >= 2)) || die "--server-cpu requires a number"
+                SERVER_CPU=$(normalize_percent "$2")
+                valid_server_cpu "$SERVER_CPU" || die "--server-cpu must be $SERVER_CPU_RULE"
+                shift 2 ;;
+            --server-memory)
+                (($# >= 2)) || die "--server-memory requires a size"
+                SERVER_MEMORY=$(normalize_server_size "$2")
+                valid_server_size "$SERVER_MEMORY" || die "--server-memory must be $SERVER_SIZE_RULE"
+                shift 2 ;;
+            --server-disk)
+                (($# >= 2)) || die "--server-disk requires a size"
+                SERVER_DISK=$(normalize_server_size "$2")
+                valid_server_size "$SERVER_DISK" || die "--server-disk must be $SERVER_SIZE_RULE"
+                shift 2 ;;
             --swap-size)
                 (($# >= 2)) || die "--swap-size requires a number"
                 SWAP_SIZE=$(normalize_swap_size "$2")
@@ -583,6 +633,19 @@ normalize_swap_size() {
     value=${value%b}
     value=${value%i}
     trim "${value%g}"
+}
+
+# Print a size in MiB: "2", "2G" and "2 GiB" become 2048, and "1536M" becomes 1536.
+normalize_server_size() {
+    local value
+    value=$(clean_input "$1")
+    value=${value,,}
+    if [[ $value =~ ^([0-9]{1,8}(\.[0-9]{1,3})?)[[:space:]]*((g|m)(i?b)?)?$ ]]; then
+        awk -v size="${BASH_REMATCH[1]}" -v unit="${BASH_REMATCH[4]:-g}" \
+            'BEGIN {printf "%d", unit == "g" ? size * 1024 : size}'
+    else
+        printf '%s' "$value"
+    fi
 }
 
 # "25565 - 25600, 30000" becomes "25565-25600,30000", and "-" becomes "none".
@@ -758,6 +821,16 @@ valid_swap_size() {
     [[ $1 =~ ^(0|[1-9][0-9]?)$ ]] && (($1 <= 64))
 }
 
+readonly SERVER_CPU_RULE="a whole number in %, where 100 is one core and 0 is no limit"
+
+valid_server_cpu() { [[ $1 =~ ^(0|[1-9][0-9]{0,5})$ ]]; }
+
+readonly SERVER_SIZE_RULE="a size from 256M to 16384G, e.g., 2G or 1536M"
+
+valid_server_size() {
+    [[ $1 =~ ^[1-9][0-9]{2,7}$ ]] && (($1 >= 256 && $1 <= 16777216))
+}
+
 valid_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535))
 }
@@ -891,6 +964,10 @@ valid_egg_url() {
 valid_eggs() {
     [[ -n $1 && $1 != *$'\n'* && ${#1} -le 2000 ]] || return 1
     [[ $1 == "none" || ! ",${1,,}," =~ ,(-|no|none), ]]
+}
+
+valid_test_server() {
+    [[ $1 == "none" ]] || { valid_eggs "$1" && [[ $1 != "all" && $1 != *,* ]]; }
 }
 
 valid_panel_name() {
@@ -1503,6 +1580,151 @@ EOF
     done
 }
 
+has_test_server() { [[ -n $TEST_SERVER && $TEST_SERVER != "none" ]]; }
+
+size_text() {
+    if (($1 % 1024 == 0)); then printf '%s GiB' "$(($1 / 1024))"; else printf '%s MiB' "$1"; fi
+}
+
+cpu_text() { if (($1 == 0)); then printf 'no CPU limit'; else printf '%s%% CPU' "$1"; fi; }
+
+# default_server_size NODE_SIZE USUAL: the usual size, or all of a smaller node.
+default_server_size() { if (($1 < $2)); then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
+set_test_server_defaults() {
+    SERVER_NAME=${SERVER_NAME:-"${TEST_SERVER^} test server"}
+    SERVER_CPU=${SERVER_CPU:-0}
+    SERVER_MEMORY=${SERVER_MEMORY:-$(default_server_size "$(node_memory_mib)" 4096)}
+    SERVER_DISK=${SERVER_DISK:-$(default_server_size "$(node_disk_mib)" 10240)}
+}
+
+egg_is_chosen() { [[ $EGGS == "all" || ",${EGGS,,}," == *",${1,,},"* ]]; }
+
+check_test_server_options() {
+    if ! has_test_server; then
+        [[ -z $SERVER_NAME$SERVER_CPU$SERVER_MEMORY$SERVER_DISK ]] || die "the --server options also need --test-server"
+        return 0
+    fi
+    [[ $DEPLOYMENT_MODE == "aio" ]] || die "--test-server applies only to All-in-One"
+    [[ -n $GAME_PORTS && $GAME_PORTS != "none" ]] || die "--test-server also needs --game-ports"
+    egg_is_chosen "$TEST_SERVER" || die "--test-server must be one of the --eggs"
+    set_test_server_defaults
+    ((SERVER_CPU <= $(nproc) * 100)) || die "--server-cpu is more than the $(($(nproc) * 100))% of this server's CPU"
+    ((SERVER_MEMORY <= $(node_memory_mib))) || die "--server-memory is more than the $(node_memory_mib) MiB for game servers"
+    ((SERVER_DISK <= $(node_disk_mib))) || die "--server-disk is more than the $(node_disk_mib) MiB for game servers"
+}
+
+# ask_server_size VARIABLE NAME DEFAULT MAXIMUM
+ask_server_size() {
+    local answer
+    while [[ -z ${!1} ]]; do
+        read_terminal -r -p "$2 for the test server, e.g., 2G or 1536M [$(size_text "$3")]: " answer
+        answer=$(clean_input "$answer")
+        answer=$(normalize_server_size "${answer:-$3M}")
+        if ! valid_server_size "$answer"; then
+            warn "Enter $SERVER_SIZE_RULE."
+        elif ((answer > $4)); then
+            warn "Game servers can use up to $4 MiB here; enter a smaller size."
+        else
+            printf -v "$1" '%s' "$answer"
+        fi
+    done
+}
+
+prompt_test_server() {
+    local default answer memory disk
+    if ! { $ASKED_INTERACTIVELY && has_terminal; } || [[ $DEPLOYMENT_MODE != "aio" ]]; then
+        check_test_server_options
+        return 0
+    fi
+    # A game server needs an egg and a port.
+    if [[ $EGGS == @(|none) || $GAME_PORTS == @(|none) ]]; then
+        ! has_test_server || warn "The test server needs an egg and game ports, so it will not be created"
+        TEST_SERVER="none" SERVER_NAME="" SERVER_CPU="" SERVER_MEMORY="" SERVER_DISK=""
+        return 0
+    fi
+    if [[ -z $TEST_SERVER ]]; then
+        default="no"
+        [[ ${PREVIOUS[test_server]:-none} == "none" ]] || default="yes"
+        confirm_default "Create a quick test server, to check that game servers work on this node?" "$default" || { TEST_SERVER="none"; return 0; }
+    fi
+    if has_test_server && ! egg_is_chosen "$TEST_SERVER"; then
+        warn "$TEST_SERVER is not one of the eggs to install."
+        TEST_SERVER=""
+    fi
+    default=${PREVIOUS[test_server]:-}
+    if [[ $default == @(|none) ]] || ! egg_is_chosen "$default"; then
+        default=""
+        [[ $EGGS == "all" ]] || default=${EGGS%%,*}
+    fi
+    # There is nothing to choose with only one egg.
+    if [[ -z $TEST_SERVER && $EGGS != "all" && $EGGS != *,* ]]; then TEST_SERVER=$EGGS; fi
+    while [[ -z $TEST_SERVER ]]; do
+        read_terminal -r -p "Egg for the test server${default:+ [$default]}: " answer
+        TEST_SERVER=$(normalize_eggs "${answer:-$default}")
+        if [[ $TEST_SERVER == "none" ]]; then
+            return 0
+        elif ! valid_test_server "$TEST_SERVER"; then
+            warn "Enter the name of one egg."
+        elif ! egg_is_chosen "$TEST_SERVER"; then
+            warn "Choose one of the eggs to install: ${EGGS//,/, }"
+        elif [[ $EGGS != "all" ]] || EGGS=$TEST_SERVER find_known_eggs; then
+            break
+        fi
+        TEST_SERVER=""
+    done
+    default="${TEST_SERVER^} test server"
+    [[ ${PREVIOUS[test_server]:-} != "$TEST_SERVER" ]] || default=${PREVIOUS[server_name]:-$default}
+    while [[ -z $SERVER_NAME ]]; do
+        read_terminal -r -p "Name of the test server [$default]: " answer
+        answer=$(clean_input "$answer")
+        SERVER_NAME=${answer:-$default}
+        valid_panel_name "$SERVER_NAME" && break
+        warn "Enter 3 to 255 characters."
+        SERVER_NAME=""
+    done
+    default=${PREVIOUS[server_cpu]:-0}
+    while [[ -z $SERVER_CPU ]]; do
+        read_terminal -r -p "CPU limit for the test server in %, where 100 is one core (0 for no limit) [$default]: " answer
+        answer=$(normalize_percent "$answer")
+        SERVER_CPU=${answer:-$default}
+        if ! valid_server_cpu "$SERVER_CPU"; then
+            warn "Enter $SERVER_CPU_RULE."
+        elif ((SERVER_CPU > $(nproc) * 100)); then
+            warn "This server has $(($(nproc) * 100))% CPU; enter a smaller number, or 0 for no limit."
+        else
+            break
+        fi
+        SERVER_CPU=""
+    done
+    memory=$(node_memory_mib) disk=$(node_disk_mib)
+    ask_server_size SERVER_MEMORY "Memory" "${PREVIOUS[server_memory]:-$(default_server_size "$memory" 4096)}" "$memory"
+    ask_server_size SERVER_DISK "Disk" "${PREVIOUS[server_disk]:-$(default_server_size "$disk" 10240)}" "$disk"
+}
+
+prompt_database_host() {
+    local answer default=1
+    $ASKED_INTERACTIVELY && has_terminal && [[ -z $DATABASE_HOST ]] || return 0
+    if confirm_default "Install MariaDB, so game servers can have databases? Some plugins need one" "${PREVIOUS[database_host]:-no}"; then
+        DATABASE_HOST="yes"
+    else
+        DATABASE_HOST="no"
+        return 0
+    fi
+    [[ ${PREVIOUS[database_access]:-} != "local" ]] || default=2
+    printf 'Who can connect to these databases?\n  1) Anyone on the internet with the username and password\n  2) Only this server and its game servers\n'
+    while true; do
+        read_terminal -r -p "Selection [$default]: " answer
+        answer=$(clean_input "$answer")
+        answer=${answer%[.)]}
+        case "${answer:-$default}" in
+            1) DATABASE_ACCESS="public"; return 0 ;;
+            2) DATABASE_ACCESS="local"; return 0 ;;
+            *) warn "Choose 1 or 2." ;;
+        esac
+    done
+}
+
 # Guess the region from the address, e.g., s3.eu-central-1.amazonaws.com.
 default_s3_region() {
     case "$1" in
@@ -1919,6 +2141,17 @@ write_config() {
             printf 'ADMIN_LAST_NAME=%q\n' "$ADMIN_LAST_NAME"
             printf 'EGG_REPOS=%q\n' "$EGG_REPOS"
             printf 'EGGS=%q\n' "$EGGS"
+            if [[ $DATABASE_HOST == "yes" ]]; then
+                printf 'DATABASE_HOST=yes\n'
+                printf 'DATABASE_ACCESS=%q\n' "${DATABASE_ACCESS:-public}"
+            fi
+            if has_test_server; then
+                printf 'TEST_SERVER=%q\n' "$TEST_SERVER"
+                printf 'SERVER_NAME=%q\n' "$SERVER_NAME"
+                printf 'SERVER_CPU=%q\n' "$SERVER_CPU"
+                printf 'SERVER_MEMORY=%q\n' "$SERVER_MEMORY"
+                printf 'SERVER_DISK=%q\n' "$SERVER_DISK"
+            fi
             printf 'REQUIRE_2FA=%q\n' "$REQUIRE_2FA"
             printf 'BACKUP_SCHEDULE=%q\n' "$BACKUP_SCHEDULE"
             printf 'BACKUP_KEEP=%q\n' "$BACKUP_KEEP"
@@ -1974,6 +2207,8 @@ load_config() {
     local new_backup_storage=$BACKUP_STORAGE new_s3_endpoint=$S3_ENDPOINT new_s3_region=$S3_REGION
     local new_s3_bucket=$S3_BUCKET new_s3_access_key=$S3_ACCESS_KEY
     local new_backup_schedule=$BACKUP_SCHEDULE new_backup_keep=$BACKUP_KEEP
+    [[ -z $DATABASE_HOST$TEST_SERVER$SERVER_NAME$SERVER_CPU$SERVER_MEMORY$SERVER_DISK ]] \
+        || die "--database-host, --private-database, --test-server and the --server options apply only to new installations"
     # These can be missing from the file.
     SFTP_PORT="" REQUIRE_2FA="" BACKUP_SCHEDULE="" BACKUP_KEEP="" SMTP_HOST="" SMTP_PORT="" SMTP_SECURITY="" SMTP_USERNAME="" SMTP_FROM=""
     BACKUP_STORAGE="" S3_ENDPOINT="" S3_REGION="" S3_BUCKET="" S3_ACCESS_KEY=""
@@ -2259,6 +2494,11 @@ check_install_target() {
     if [[ -d $INSTALL_DIR ]] && find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
         die "$INSTALL_DIR is not empty; refusing to overwrite an existing or partial installation"
     fi
+    [[ $DEPLOYMENT_MODE != "wings" ]] || check_test_server_options
+    if [[ $DATABASE_HOST == "yes" ]]; then
+        [[ $DEPLOYMENT_MODE == "aio" ]] || die "--database-host applies only to All-in-One"
+        [[ ! -e $DATABASE_INSTALL_DIR ]] || die "$DATABASE_INSTALL_DIR already exists; move it away, or install without a database"
+    fi
 }
 
 # Host ports this installation binds, publicly or on localhost.
@@ -2326,6 +2566,12 @@ confirm_install() {
     fi
     if [[ -n $EGG_REPOS && $EGG_REPOS != "none" ]]; then
         limits+=$'\n'"  Eggs:         ${EGG_REPOS//,/, } (install: ${EGGS:-none})"
+    fi
+    if [[ $DATABASE_HOST == "yes" ]]; then
+        limits+=$'\n'"  Databases:    MariaDB, $([[ $DATABASE_ACCESS == "public" ]] && printf 'reachable from the internet' || printf 'only reachable from this server')"
+    fi
+    if has_test_server; then
+        limits+=$'\n'"  Test server:  ${SERVER_NAME} (${TEST_SERVER}, $(cpu_text "$SERVER_CPU"), $(size_text "$SERVER_MEMORY") memory, $(size_text "$SERVER_DISK") disk)"
     fi
     if [[ $DEPLOYMENT_MODE != "panel" ]]; then
         limits+=$'\n'"  SFTP port:    ${SFTP_PORT:-2022}"
@@ -2402,6 +2648,14 @@ start_editing() {
     if [[ -n $EGG_REPOS ]]; then PREVIOUS[egg_repos]=${EGG_REPOS/#none/-}; fi
     if [[ $EGGS == "none" ]]; then PREVIOUS[eggs]="-"; elif [[ -n $EGGS ]]; then PREVIOUS[eggs]=$EGGS; fi
     EGG_REPOS="" EGGS=""
+    if [[ -n $DATABASE_HOST ]]; then PREVIOUS[database_host]=$DATABASE_HOST; fi
+    if [[ -n $DATABASE_ACCESS ]]; then PREVIOUS[database_access]=$DATABASE_ACCESS; fi
+    if [[ -n $TEST_SERVER ]]; then PREVIOUS[test_server]=$TEST_SERVER; fi
+    if [[ -n $SERVER_NAME ]]; then PREVIOUS[server_name]=$SERVER_NAME; fi
+    if [[ -n $SERVER_CPU ]]; then PREVIOUS[server_cpu]=$SERVER_CPU; fi
+    if [[ -n $SERVER_MEMORY ]]; then PREVIOUS[server_memory]=$SERVER_MEMORY; fi
+    if [[ -n $SERVER_DISK ]]; then PREVIOUS[server_disk]=$SERVER_DISK; fi
+    DATABASE_HOST="" DATABASE_ACCESS="" TEST_SERVER="" SERVER_NAME="" SERVER_CPU="" SERVER_MEMORY="" SERVER_DISK=""
     if [[ -n $SFTP_PORT ]]; then PREVIOUS[sftp_port]=$SFTP_PORT; fi
     if [[ -n $REQUIRE_2FA ]]; then PREVIOUS[require_2fa]=$REQUIRE_2FA; fi
     if [[ -n $BACKUP_SCHEDULE ]]; then PREVIOUS[backup_schedule]=$BACKUP_SCHEDULE; fi
@@ -2997,6 +3251,136 @@ set_up_eggs() {
     if $problem; then warn "Install the missing eggs in the Panel under Admin > Egg Library"; fi
 }
 
+# The address of this server inside Docker, which can't be reached from the internet.
+docker_host_address() { ip -4 -o addr show docker0 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}'; }
+
+database_compose() { INSTALL_DIR=$DATABASE_INSTALL_DIR compose "$@"; }
+
+database_is_installed() { [[ $DATABASE_HOST == "yes" && -f "${DATABASE_INSTALL_DIR}/compose.yml" ]]; }
+
+# Run a script in the MariaDB container, which gets the root password.
+in_database() { database_compose exec -T database bash -c "export MYSQL_PWD=\$MARIADB_ROOT_PASSWORD; set -eo pipefail; $1"; }
+
+database_setting() { sed -nE "s/^ *- ([0-9.]+):([0-9]+):3306\$/\\$1/p" "${DATABASE_INSTALL_DIR}/compose.yml"; }
+
+is_game_port() {
+    local part
+    for part in ${GAME_PORTS//,/ }; do
+        [[ $part != "none" ]] && (($1 >= ${part%-*} && $1 <= ${part#*-})) && return 0
+    done
+    return 1
+}
+
+database_responds() {
+    local attempts=$1 attempt
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        database_compose exec -T database healthcheck.sh --connect --innodb_initialized < /dev/null >/dev/null 2>&1 && return 0
+        ((attempt == attempts)) || sleep 2
+    done
+    return 1
+}
+
+# start_database [PORT]: install MariaDB if needed, start it, and set database_address and database_port.
+start_database() {
+    local root_password bind port
+    database_address=$(docker_host_address)
+    validate_ipv4 "$database_address" || { warn "Could not find Docker's own address"; return 1; }
+    if [[ ! -f "${DATABASE_INSTALL_DIR}/compose.yml" ]]; then
+        bind=$database_address
+        [[ $DATABASE_ACCESS != "public" ]] || bind="0.0.0.0"
+        for port in ${1:-} {3306..3399} ""; do
+            [[ -n $port ]] || { warn "The ports 3306 to 3399 are already in use"; return 1; }
+            port_in_use "$port" || is_game_port "$port" || break
+        done
+        root_password=$(openssl rand -hex 24)
+        install -d -m 700 "$DATABASE_INSTALL_DIR" || return 1
+        cat > "${DATABASE_INSTALL_DIR}/compose.yml" <<EOF || return 1
+# Created by the Calagopus installer
+services:
+  database:
+    image: mariadb:12
+    container_name: calagopus-database
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${root_password}
+      MARIADB_ROOT_HOST: localhost
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - ./data:/var/lib/mysql
+    ports:
+      - ${bind}:${port}:3306
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+EOF
+        chmod 600 "${DATABASE_INSTALL_DIR}/compose.yml"
+    fi
+    database_port=$(database_setting 2)
+    database_compose up -d || return 1
+    database_responds 60 || { warn "MariaDB did not start; see: cd $DATABASE_INSTALL_DIR && docker compose logs --tail 50"; return 1; }
+}
+
+# Create the Panel's account and set database_password. Only Docker's private addresses can use it.
+create_database_account() {
+    local network accounts="" users=""
+    database_password=$(openssl rand -hex 24)
+    for network in 10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0; do
+        accounts+="${accounts:+, }'calagopus'@'${network}' IDENTIFIED BY '${database_password}'"
+        users+="${users:+, }'calagopus'@'${network}'"
+    done
+    in_database 'mariadb -u root' <<< "CREATE OR REPLACE USER ${accounts}; GRANT ALL PRIVILEGES ON *.* TO ${users} WITH GRANT OPTION;"
+}
+
+# Some networks can't reach their own public address, so try it from a container.
+database_reachable_at() {
+    docker run --rm --entrypoint timeout mariadb:12 10 bash -c 'exec 3<>"/dev/tcp/$0/$1" && [[ -n $(head -c 5 <&3 | tr -d "\0") ]]' \
+        "$1" "$database_port" >/dev/null 2>&1
+}
+
+# Empty if users should see the private address.
+public_database_address() {
+    local address=${GAME_ADDRESS:-$PUBLIC_IP}
+    if [[ $DATABASE_ACCESS == "public" ]] && database_reachable_at "$address"; then printf '%s' "$address"; fi
+}
+
+# Install MariaDB and add it to the Panel. The installation continues if this fails.
+set_up_database_host() {
+    local PANEL_URL="http://127.0.0.1:8000" PANEL_COOKIES=$1
+    local database_address="" database_port="" database_password="" public_host="" node uuid
+    [[ $DATABASE_HOST == "yes" ]] || return 0
+    info "Installing MariaDB for the databases of game servers"
+    if ! panel_api GET /api/admin/nodes || ! node=$(jq -er '.nodes.data[0].uuid' <<< "$PANEL_RESPONSE") \
+        || ! panel_api GET "/api/admin/database-hosts?per_page=100"; then
+        warn "Could not check the Panel's database hosts: $(panel_problem)"
+    elif ! start_database || ! create_database_account; then
+        warn "MariaDB could not be set up"
+    # Left from an interrupted installation, with the old password.
+    elif uuid=$(jq -r 'first(.database_hosts.data[] | select(.name == "MariaDB") | .uuid) // empty' <<< "$PANEL_RESPONSE") \
+        && [[ -n $uuid ]] && ! panel_api DELETE "/api/admin/database-hosts/${uuid}" '{}'; then
+        warn "Could not replace the database host: $(panel_problem)"
+    elif ! public_host=$(public_database_address) || ! panel_api POST /api/admin/database-hosts "$(jq -n --arg host "$database_address" --argjson port "$database_port" \
+        --arg password "$database_password" --arg public "$public_host" '{name: "MariaDB", type: "mysql", deployment_enabled: true, maintenance_enabled: false,
+            public_host: (if $public == "" then null else $public end), public_port: (if $public == "" then null else $port end),
+            credentials: {type: "details", host: $host, port: $port, username: "calagopus", password: $password}}')" \
+        || ! uuid=$(jq -er '.database_host.uuid' <<< "$PANEL_RESPONSE") \
+        || ! panel_api POST "/api/admin/nodes/${node}/database-hosts" "{\"database_host_uuid\": \"${uuid}\"}"; then
+        warn "Could not add the database host to the Panel: $(panel_problem)"
+    elif ! panel_api POST "/api/admin/database-hosts/${uuid}/test" '{}'; then
+        warn "The Panel can't connect to MariaDB: $(panel_problem)"
+    else
+        success "Game servers can have databases, on ${public_host:-$database_address}:${database_port}"
+        if [[ $DATABASE_ACCESS == "public" ]]; then
+            info "If your hosting provider has a firewall, open port $database_port there too"
+            [[ -n $public_host ]] || warn "Game servers can't reach ${GAME_ADDRESS:-$PUBLIC_IP}:${database_port}, so the Panel shows them $database_address; use ${GAME_ADDRESS:-$PUBLIC_IP} from the internet"
+        fi
+        return 0
+    fi
+    warn "Game servers can't have databases yet; add a database host in the Panel under Admin > Database Hosts"
+}
+
 bootstrap_admin() {
     local state status account_status user_count payload http_status cookie_jar response_file settings_payload
     state=$(cat "$STATE_FILE" 2>/dev/null || true)
@@ -3062,7 +3446,9 @@ bootstrap_admin() {
         -o "$response_file" -b "$cookie_jar" -w '%{http_code}' \
         -X PUT -H 'Content-Type: application/json' \
         --data-binary @- http://127.0.0.1:8000/api/admin/settings || true)
-    unset settings_payload ADMIN_PASSWORD
+    unset settings_payload
+    # Needed again to create the test server.
+    has_test_server || ADMIN_PASSWORD=""
     if [[ $http_status == "403" ]] && grep -q 'two-factor authentication required' "$response_file"; then
         info "The Panel was already set up before the installation was interrupted"
     else
@@ -3070,8 +3456,10 @@ bootstrap_admin() {
             || die "administrator was created, but the Panel rejected its secure initial settings (HTTP $http_status)"
         [[ $DEPLOYMENT_MODE != "aio" ]] || set_up_integrated_node "$cookie_jar"
         set_up_eggs "$cookie_jar"
+        set_up_database_host "$cookie_jar"
         set_up_mail "$cookie_jar"
-        require_two_factor "$cookie_jar"
+        # The test server is created later, and needs this to still be off.
+        has_test_server || require_two_factor "$cookie_jar"
     fi
     SMTP_PASSWORD="" S3_SECRET_KEY=""
 
@@ -3082,6 +3470,92 @@ bootstrap_admin() {
     rm -f -- "$cookie_jar" "$response_file"
     trap - RETURN EXIT
     success "Initial administrator $ADMIN_USERNAME created; public registration is disabled"
+}
+
+# Print the egg with this name from the Panel.
+find_installed_egg() {
+    local nest nests search
+    search=$(jq -rn --arg name "$1" '$name | @uri')
+    panel_api GET "/api/admin/nests?per_page=100" || return 1
+    nests=$(jq -r '.nests.data[].uuid' <<< "$PANEL_RESPONSE") || return 1
+    for nest in $nests; do
+        panel_api GET "/api/admin/nests/${nest}/eggs?per_page=100&search=${search}" || return 1
+        jq -ec --arg name "$1" 'first(.eggs.data[]
+            | select((.name | gsub("\\s+"; " ") | ascii_downcase) == ($name | ascii_downcase)))' <<< "$PANEL_RESPONSE" && return 0
+    done
+    return 1
+}
+
+# The Panel's request for the test server. Minecraft starts later, because its EULA must be accepted first.
+test_server_json() {
+    jq -n --arg node "$1" --arg owner "$2" --arg port "$3" --argjson egg "$4" --arg name "$SERVER_NAME" \
+        --argjson cpu "$SERVER_CPU" --argjson memory "$SERVER_MEMORY" --argjson disk "$SERVER_DISK" '
+        {node_uuid: $node, owner_uuid: $owner, egg_uuid: $egg.uuid, backup_configuration_uuid: null,
+         allocation_uuid: $port, allocation_uuids: [], external_id: null, name: $name, description: null,
+         start_on_completion: ($egg.features | index("eula") | not), skip_installer: false,
+         limits: {cpu: $cpu, memory: $memory, memory_overhead: 0, swap: 0, disk: $disk, io_weight: null},
+         pinned_cpus: [], startup: ($egg.startup_commands | .Default // first(.[])), image: ($egg.docker_images | first(.[])),
+         timezone: null, hugepages_passthrough_enabled: false, kvm_passthrough_enabled: false,
+         feature_limits: {allocations: 5, databases: 5, backups: 5, schedules: 5}, variables: []}
+    '
+}
+
+# The installation continues if this fails.
+create_test_server() {
+    local node owner port egg address deadline=$((SECONDS + 60))
+    info "Creating the test server $SERVER_NAME"
+    if ! panel_api GET /api/admin/servers; then
+        warn "Could not create the test server: $(panel_problem)"
+        return 0
+    elif jq -e '.servers.total > 0' <<< "$PANEL_RESPONSE" >/dev/null; then
+        success "The test server was already created"
+        return 0
+    fi
+    if ! egg=$(find_installed_egg "$TEST_SERVER"); then
+        warn "Could not create the test server, because the egg $TEST_SERVER is not installed"
+    elif ! panel_api GET /api/client/account || ! owner=$(jq -er '.user.uuid' <<< "$PANEL_RESPONSE") \
+        || ! panel_api GET /api/admin/nodes || ! node=$(jq -er '.nodes.data[0].uuid' <<< "$PANEL_RESPONSE") \
+        || ! panel_api GET "/api/admin/nodes/${node}/allocations/available?per_page=1" \
+        || ! port=$(jq -er '.allocations.data[0].uuid' <<< "$PANEL_RESPONSE"); then
+        warn "Could not find a free port for the test server"
+    else
+        address="${GAME_ADDRESS:-$PUBLIC_IP}:$(jq -r '.allocations.data[0].port' <<< "$PANEL_RESPONSE")"
+        # Wings can still be starting.
+        until panel_api POST /api/admin/servers "$(test_server_json "$node" "$owner" "$port" "$egg")"; do
+            if [[ $PANEL_STATUS == 4* ]] || ((SECONDS >= deadline)); then
+                warn "Could not create the test server: $(panel_problem)"
+                warn "Create it in the Panel under Admin > Servers"
+                return 0
+            fi
+            sleep 2
+        done
+        TEST_SERVER_ADDRESS=$address
+        success "The test server $SERVER_NAME is being installed; its address is $address"
+        return 0
+    fi
+    warn "Create it in the Panel under Admin > Servers"
+}
+
+# Runs after the last restart of the Panel, which would interrupt the test server's installation.
+set_up_test_server() {
+    local PANEL_URL="http://127.0.0.1:8000" PANEL_COOKIES cookie_jar
+    has_test_server || return 0
+    prompt_admin_inputs
+    panel_responds 90 || die "the Panel did not start again after it was published"
+    cookie_jar=$(mktemp /run/calagopus-admin-cookie.XXXXXX)
+    trap 'rm -f -- "${cookie_jar:-}"' RETURN EXIT
+    PANEL_COOKIES=$cookie_jar
+    admin_login_json | curl -sS -o /dev/null -c "$cookie_jar" -H 'Content-Type: application/json' \
+        --data-binary @- http://127.0.0.1:8000/api/auth/login || true
+    ADMIN_PASSWORD=""
+    if panel_api GET /api/admin/nodes; then
+        create_test_server
+        require_two_factor "$cookie_jar"
+    elif [[ $PANEL_RESPONSE != *"two-factor authentication required"* ]]; then
+        die "could not log in as $ADMIN_USERNAME; run the installer with --finish and the right password"
+    fi
+    rm -f -- "$cookie_jar"
+    trap - RETURN EXIT
 }
 
 # ------------------------------------------------------------------------------
@@ -3328,6 +3802,7 @@ publish_panel() {
         (cd "$INSTALL_DIR" && docker compose config --quiet && docker compose up -d)
     fi
     configure_ufw
+    set_up_test_server
     printf 'published\n' > "$STATE_FILE"
 }
 
@@ -3507,6 +3982,15 @@ check_backup_schedule() {
     fi
 }
 
+check_database_host() {
+    database_is_installed || return 0
+    if database_responds "$1"; then
+        success "MariaDB is running"
+    else
+        check_failed "MariaDB is not running; see: cd $DATABASE_INSTALL_DIR && docker compose logs --tail 50"
+    fi
+}
+
 check_wings() {
     local attempts=$1 panel_address
     if wings_responds "$attempts"; then
@@ -3545,6 +4029,7 @@ run_checks() {
         if [[ $DEPLOYMENT_MODE == "aio" ]]; then
             check_sftp "$attempts"
             check_sftp_address
+            check_database_host "$attempts"
         fi
         check_backup_schedule
     fi
@@ -4212,6 +4697,83 @@ update_installation() {
     fi
 }
 
+DATABASE_COPY="${DATABASE_INSTALL_DIR}/data.before-update"
+
+# Put MariaDB back as it was before the update.
+rollback_database() {
+    trap '' INT TERM HUP
+    warn "$1; putting the previous version of MariaDB back"
+    database_compose stop || true
+    if [[ -d $DATABASE_COPY ]]; then
+        rm -rf -- "${DATABASE_INSTALL_DIR}/data" && mv "$DATABASE_COPY" "${DATABASE_INSTALL_DIR}/data" || return 1
+    fi
+    rm -rf -- "${DATABASE_COPY}.partial"
+    docker tag "${ROLLBACK_IMAGE}:database" "$(database_compose config --images)" \
+        && database_compose up -d --pull never && database_responds 60 || return 1
+    docker image rm "${ROLLBACK_IMAGE}:database" >/dev/null 2>&1 || true
+    success "The previous version of MariaDB works again"
+}
+
+database_version() { in_database 'mariadbd --version' < /dev/null 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true; }
+
+# Returns 1 if MariaDB was not updated.
+update_database() {
+    local container old_version image size free
+    database_is_installed || return 0
+    info "Checking for a new version of MariaDB"
+    if [[ -e $DATABASE_COPY ]]; then
+        warn "$DATABASE_COPY is left from an interrupted update; check that the databases work, then delete it"
+        return 1
+    fi
+    database_responds 5 || { warn "MariaDB is not running, so it was not updated; see: cd $DATABASE_INSTALL_DIR && docker compose logs --tail 50"; return 1; }
+    container=$(database_compose ps -q database)
+    old_version=$(database_version)
+    image=$(database_compose config --images)
+    docker tag "$(docker inspect -f '{{.Image}}' "$container")" "${ROLLBACK_IMAGE}:database" || return 1
+    database_compose pull || { warn "Could not download the new version of MariaDB"; return 1; }
+    if [[ $(docker image inspect -f '{{.Id}}' "$image") == $(docker image inspect -f '{{.Id}}' "${ROLLBACK_IMAGE}:database") ]]; then
+        docker image rm "${ROLLBACK_IMAGE}:database" >/dev/null 2>&1 || true
+        success "MariaDB is already up to date"
+        return 0
+    fi
+    size=$(du -sk "${DATABASE_INSTALL_DIR}/data" | cut -f 1)
+    free=$(df -Pk "$DATABASE_INSTALL_DIR" | awk 'NR == 2 {print $4}')
+    if ((free < size + 262144)); then
+        docker tag "${ROLLBACK_IMAGE}:database" "$image"
+        warn "There is not enough disk space to copy the databases first, so MariaDB was not updated"
+        return 1
+    fi
+    trap 'rollback_database "The update was interrupted" || true; exit 1' INT TERM HUP
+    info "Updating MariaDB; databases are unavailable for a moment"
+    rm -rf -- "${DATABASE_COPY}.partial"
+    if ! database_compose stop || ! cp -a "${DATABASE_INSTALL_DIR}/data" "${DATABASE_COPY}.partial" \
+        || ! mv "${DATABASE_COPY}.partial" "$DATABASE_COPY" || ! database_compose up -d || ! database_responds 60; then
+        rollback_database "The new version of MariaDB did not start" \
+            || warn "MariaDB could not be put back; the previous data is in $DATABASE_COPY, and the previous image is ${ROLLBACK_IMAGE}:database"
+        trap - INT TERM HUP
+        return 1
+    fi
+    trap - INT TERM HUP
+    rm -rf -- "$DATABASE_COPY"
+    docker image rm "${ROLLBACK_IMAGE}:database" >/dev/null 2>&1 || true
+    success "Updated MariaDB from ${old_version:-unknown} to $(database_version)"
+}
+
+# Update Caddy if this installer set it up. An error only shows a warning.
+update_caddy() {
+    local old_version
+    [[ -f "${INSTALL_DIR}/.installer-caddy-owned" ]] && command -v caddy >/dev/null || return 0
+    info "Checking for a new version of Caddy"
+    old_version=$(dpkg-query -W -f '${Version}' caddy 2>/dev/null || true)
+    if ! apt_get update -qq || ! apt_get install -y -qq --only-upgrade -o Dpkg::Options::=--force-confold caddy >/dev/null; then
+        warn "Could not update Caddy; try: apt-get update && apt-get install --only-upgrade caddy"
+    elif [[ $(dpkg-query -W -f '${Version}' caddy 2>/dev/null || true) == "$old_version" ]]; then
+        success "Caddy is already up to date"
+    else
+        success "Updated Caddy from $old_version to $(dpkg-query -W -f '${Version}' caddy)"
+    fi
+}
+
 # ------------------------------------------------------------------------------
 # Backups
 # ------------------------------------------------------------------------------
@@ -4221,6 +4783,11 @@ readonly BACKUP_FOLDERS="data build/extensions build/extension-migrations build/
 readonly BACKUP_UNIT="/etc/systemd/system/calagopus-backup"
 RESTORE_WORK=""
 RESTORING_DATABASE=false
+# Set if the backup has the databases of game servers.
+BACKUP_MARIADB_ADDRESS=""
+BACKUP_MARIADB_PORT=""
+RESTORING_MARIADB=false
+MARIADB_ADDED=false
 PANEL_WORKED=false
 
 # Create the script used by --backup, --restore and the backup timer.
@@ -4267,8 +4834,11 @@ database_size=$(in_container db psql -U panel -d panel -At -c 'SELECT pg_databas
     || fail "the database is not running"
 files_size=$( (du -sck -- "${files[@]}" 2>/dev/null || true) | awk 'END {print $1}')
 free=$(df -Pk backups | awk 'NR == 2 {print $4}')
+mariadb=/opt/calagopus-database
+mariadb_size=0
+if [[ -f $mariadb/compose.yml ]]; then mariadb_size=$(du -sk "$mariadb/data" | cut -f 1); fi
 # Keep 256 MiB free.
-needed=$((database_size + files_size + 262144))
+needed=$((database_size + files_size + mariadb_size + 262144))
 ((free >= needed)) || fail "not enough disk space for a backup: it needs $((needed / 1024)) MiB, but only $((free / 1024)) MiB is free"
 
 created=$(date -u +%Y%m%dT%H%M%SZ)
@@ -4280,9 +4850,39 @@ in_container db pg_dump -U panel panel | gzip > "$work/database.sql.gz" || fail 
 grep -q 'PostgreSQL database dump complete' <<< "$(gzip -dc "$work/database.sql.gz" | tail -n 10)" \
     || fail "the saved database is not complete"
 
+# The databases of game servers, and their users.
+extra_files=()
+if [[ -f $mariadb/compose.yml ]]; then
+    (cd "$mariadb" && in_container database true) 2>/dev/null || fail "MariaDB is not running; start it with: cd $mariadb && docker compose up -d"
+    (cd "$mariadb" && docker compose exec -T database bash -s) <<'SCRIPT' | gzip > "$work/databases.sql.gz" || fail "could not save the databases of game servers"
+set -eo pipefail
+export MYSQL_PWD=$MARIADB_ROOT_PASSWORD
+sql() { mariadb -u root -Nre "$1" < /dev/null; }
+names=$(sql "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')")
+if [[ -n $names ]]; then
+    mapfile -t names <<< "$names"
+    mariadb-dump -u root --single-transaction --routines --events --triggers --add-drop-database --databases "${names[@]}" < /dev/null
+fi
+users=$(sql "SELECT CONCAT(QUOTE(user), '@', QUOTE(host)) FROM mysql.global_priv WHERE user NOT IN ('', 'root', 'healthcheck', 'mariadb.sys', 'PUBLIC')")
+while IFS= read -r user; do
+    [[ -n $user ]] || continue
+    create=$(sql "SHOW CREATE USER $user")
+    grants=$(sql "SHOW GRANTS FOR $user")
+    printf '%s;\n' "${create/#CREATE USER/CREATE OR REPLACE USER}"
+    sed 's/$/;/' <<< "$grants"
+done <<< "$users"
+printf -- '-- Calagopus databases complete\n'
+SCRIPT
+    grep -qx -- '-- Calagopus databases complete' <<< "$(gzip -dc "$work/databases.sql.gz" | tail -n 1)" \
+        || fail "the saved databases of game servers are not complete"
+    sed -nE 's/^ *- ([0-9.]+):([0-9]+):3306$/mariadb_address=\1\nmariadb_port=\2/p' "$mariadb/compose.yml" >> "$work/backup.info"
+    printf 'mariadb_size=%s\n' "$mariadb_size" >> "$work/backup.info"
+    extra_files=(databases.sql.gz)
+fi
+
 # Status 1 means that a file changed while it was read, which is fine here.
 status=0
-tar --numeric-owner -czf "$work/backup.tar.gz" -C "$work" backup.info database.sql.gz \
+tar --numeric-owner -czf "$work/backup.tar.gz" -C "$work" backup.info database.sql.gz "${extra_files[@]}" \
     -C "$PWD" "${files[@]}" "${system_files[@]}" || status=$?
 ((status <= 1)) || fail "could not write the backup"
 if ! gzip -t "$work/backup.tar.gz" || ! tar -tzf "$work/backup.tar.gz" > /dev/null; then
@@ -4379,14 +4979,14 @@ version_is_newer() {
 valid_backup_paths() {
     local folders="calagopus-wings|${BACKUP_FOLDERS// /|}"
     ! grep -Eq '(^|/)\.\.(/|$)' <<< "$1" \
-        && ! grep -Evq "^(backup\.info|database\.sql\.gz|compose\.yml|\.installer\.conf|\.installer-state|wings-config\.yml|caddy/Caddyfile|(${folders})(/.*)?)\$" <<< "$1"
+        && ! grep -Evq "^(backup\.info|databases?\.sql\.gz|compose\.yml|\.installer\.conf|\.installer-state|wings-config\.yml|caddy/Caddyfile|(${folders})(/.*)?)\$" <<< "$1"
 }
 
 encryption_key_line() { grep -E '^[[:space:]]*-[[:space:]]*["'\'']?APP_ENCRYPTION_KEY=' "$1"; }
 
 # Check the backup and ask before replacing anything.
 check_backup() {
-    local file=$1 paths listing details created version installed mode needed free name
+    local file=$1 paths listing details created version installed mode needed free name mariadb_size=0
     [[ -f $file && -r $file ]] || die "cannot read the backup file: $file"
     info "Checking the backup"
     if ! gzip -t "$file" 2>/dev/null || ! paths=$(tar -tzf "$file" 2>/dev/null) \
@@ -4396,7 +4996,7 @@ check_backup() {
     for name in backup.info database.sql.gz compose.yml .installer.conf; do
         [[ $(grep -Fxc -- "$name" <<< "$paths") == 1 ]] || die "this is not a complete Panel backup; $name is missing or present twice"
     done
-    if ! valid_backup_paths "$paths" || grep -qv '^[-dlh]' <<< "$listing"; then
+    if (($(grep -Fxc -- databases.sql.gz <<< "$paths" || true) > 1)) || ! valid_backup_paths "$paths" || grep -qv '^[-dlh]' <<< "$listing"; then
         die "the backup contains unexpected files, so it was not used"
     fi
     details=$(tar -xzOf "$file" backup.info)
@@ -4406,6 +5006,14 @@ check_backup() {
     needed=$(backup_info database_size "$details")
     [[ $created =~ ^[0-9]{8}T[0-9]{6}Z$ && $version =~ ^[0-9A-Za-z.:+_@/-]+$ && $mode == @(aio|panel) && $needed =~ ^[0-9]{1,12}$ ]] \
         || die "the backup's details are not valid"
+    if grep -Fxq databases.sql.gz <<< "$paths"; then
+        BACKUP_MARIADB_ADDRESS=$(backup_info mariadb_address "$details")
+        BACKUP_MARIADB_PORT=$(backup_info mariadb_port "$details")
+        mariadb_size=$(backup_info mariadb_size "$details")
+        validate_ipv4 "$BACKUP_MARIADB_ADDRESS" && valid_port "$BACKUP_MARIADB_PORT" && [[ $mariadb_size =~ ^[0-9]{1,12}$ ]] \
+            || die "the backup's details are not valid"
+        needed=$((needed + mariadb_size))
+    fi
     [[ $mode == "$DEPLOYMENT_MODE" ]] \
         || die "this is a backup of \"$(mode_name "$mode")\", but \"$(mode_name "$DEPLOYMENT_MODE")\" is installed here"
 
@@ -4419,6 +5027,7 @@ check_backup() {
     # Room for the unpacked backup, its database and the safety backup, plus 256 MiB.
     needed=$((needed + $(awk '{size += $3} END {printf "%d", size / 1024}' <<< "$listing") + 262144))
     needed=$((needed + $( (cd "$INSTALL_DIR" && du -sck postgres $BACKUP_FOLDERS 2>/dev/null || true) | awk 'END {print $1}')))
+    if database_is_installed; then needed=$((needed + $(du -sk "${DATABASE_INSTALL_DIR}/data" | cut -f 1))); fi
     free=$(df -Pk "$INSTALL_DIR" | awk 'NR == 2 {print $4}')
     ((free >= needed)) || die "not enough disk space to restore: it needs $((needed / 1024)) MiB, but only $((free / 1024)) MiB is free"
 
@@ -4429,6 +5038,11 @@ check_backup() {
     warn "This replaces the Panel's users, servers and settings. Everything added after the backup is removed from the Panel"
     if [[ $DEPLOYMENT_MODE == "aio" ]]; then
         warn "The files of your game servers are not in the backup and stay as they are"
+        if [[ -n $BACKUP_MARIADB_PORT ]]; then
+            warn "The databases of game servers are replaced too; stop the game servers that use them first"
+        elif database_is_installed; then
+            warn "The databases of game servers are not in the backup and stay as they are"
+        fi
     fi
     if ! $ASSUME_YES; then
         has_terminal || die "add --yes to restore without a terminal"
@@ -4452,9 +5066,37 @@ restore_encryption_key() {
 }
 
 # "set -e" does not work here, as in backup_before_update.
+# Replace all databases of game servers and their users with those in a backup.
+restore_game_databases() {
+    # shellcheck disable=SC2016
+    gzip -dc "$1" | in_database '{
+        mariadb -u root -Nre "SELECT CONCAT(\"DROP DATABASE \`\", REPLACE(schema_name, \"\`\", \"\`\`\"), \"\`;\") FROM information_schema.schemata
+            WHERE schema_name NOT IN (\"mysql\", \"sys\", \"information_schema\", \"performance_schema\")" < /dev/null
+        mariadb -u root -Nre "SELECT CONCAT(\"DROP USER \", QUOTE(user), \"@\", QUOTE(host), \";\") FROM mysql.global_priv
+            WHERE user NOT IN (\"\", \"root\", \"healthcheck\", \"mariadb.sys\", \"PUBLIC\")" < /dev/null
+        cat
+    } | mariadb -u root'
+}
+
+# Install MariaDB first if only the backup has it.
+apply_mariadb_backup() {
+    local database_address="" database_port=""
+    [[ -n $BACKUP_MARIADB_PORT ]] || return 0
+    if ! database_is_installed; then
+        [[ ! -e $DATABASE_INSTALL_DIR ]] || { warn "$DATABASE_INSTALL_DIR already exists"; return 1; }
+        info "Installing MariaDB for the databases in the backup"
+        MARIADB_ADDED=true DATABASE_HOST="yes" DATABASE_ACCESS="local"
+        [[ $BACKUP_MARIADB_ADDRESS != "0.0.0.0" ]] || DATABASE_ACCESS="public"
+    fi
+    start_database "$BACKUP_MARIADB_PORT" || return 1
+    RESTORING_MARIADB=true
+    restore_game_databases "${RESTORE_WORK}/new/databases.sql.gz"
+}
+
 apply_backup() {
     local folder
     compose stop || return 1
+    apply_mariadb_backup || return 1
     for folder in $BACKUP_FOLDERS; do
         [[ -e "${INSTALL_DIR}/${folder}" || -e "${RESTORE_WORK}/new/${folder}" ]] || continue
         mkdir -p "${INSTALL_DIR}/${folder}" "${RESTORE_WORK}/new/${folder}" "${RESTORE_WORK}/old/build" \
@@ -4468,6 +5110,14 @@ apply_backup() {
     restore_database "${RESTORE_WORK}/new/database.sql.gz" \
         && compose up -d --pull never || return 1
     updated_service_works || { compose logs --no-color --tail 50 web >&2; return 1; }
+}
+
+rollback_mariadb() {
+    if $MARIADB_ADDED; then
+        database_compose down; rm -rf -- "$DATABASE_INSTALL_DIR"
+    elif $RESTORING_MARIADB; then
+        restore_game_databases "${RESTORE_WORK}/old/databases.sql.gz"
+    fi
 }
 
 rollback_restore() {
@@ -4486,6 +5136,7 @@ rollback_restore() {
     done
     rm -f -- "${INSTALL_DIR}/cache/dump.rdb"
     if { ! $RESTORING_DATABASE || restore_database "${RESTORE_WORK}/old/database.sql.gz"; } \
+        && rollback_mariadb \
         && compose up -d --pull never \
         && { ! $PANEL_WORKED || updated_service_works; }; then
         rm -rf -- "$RESTORE_WORK"
@@ -4508,7 +5159,9 @@ restore_panel() {
     mkdir "${RESTORE_WORK}/new" "${RESTORE_WORK}/old"
     if ! tar --numeric-owner -xzf "$file" -C "${RESTORE_WORK}/new" || [[ -L "${RESTORE_WORK}/new/data" ]] \
         || [[ $(encryption_key_line "${RESTORE_WORK}/new/compose.yml" | wc -l) != 1 ]] \
-        || ! grep -q 'PostgreSQL database dump complete' <<< "$(gzip -dc "${RESTORE_WORK}/new/database.sql.gz" | tail -n 10)"; then
+        || ! grep -q 'PostgreSQL database dump complete' <<< "$(gzip -dc "${RESTORE_WORK}/new/database.sql.gz" | tail -n 10)" \
+        || { [[ -n $BACKUP_MARIADB_PORT ]] && ! grep -qx -- '-- Calagopus databases complete' \
+            <<< "$(gzip -dc "${RESTORE_WORK}/new/databases.sql.gz" | tail -n 1)"; }; then
         rm -rf -- "$RESTORE_WORK"
         die "the backup is not complete; nothing was changed"
     fi
@@ -4521,7 +5174,8 @@ restore_panel() {
     info "Stopping the Panel and backing up its current data"
     if ! compose stop web || ! compose up -d --pull never db \
         || ! safety=$(PANEL_VERSION=$version "${INSTALL_DIR}/backup.sh" before-restore) \
-        || ! tar -xzf "$safety" -C "${RESTORE_WORK}/old" database.sql.gz; then
+        || ! tar -xzf "$safety" -C "${RESTORE_WORK}/old" database.sql.gz \
+        || { database_is_installed && ! tar -xzf "$safety" -C "${RESTORE_WORK}/old" databases.sql.gz; }; then
         rollback_restore "the current data could not be backed up, so nothing was restored"
     fi
     # Keep the scheduled backup waiting until the restore is done.
@@ -4534,11 +5188,18 @@ restore_panel() {
     fi
     trap - INT TERM HUP
     rm -rf -- "$RESTORE_WORK"
+    if $MARIADB_ADDED; then
+        save_setting DATABASE_HOST yes
+        save_setting DATABASE_ACCESS "$DATABASE_ACCESS"
+    fi
+    if [[ -n $BACKUP_MARIADB_PORT && $(database_setting 2) != "$BACKUP_MARIADB_PORT" ]]; then
+        warn "MariaDB now uses port $(database_setting 2) instead of $BACKUP_MARIADB_PORT; change it in the Panel under Admin > Database Hosts"
+    fi
     success "The backup was restored. Log in with an account from the backup"
     info "To undo this, run the installer with --restore $safety"
     url=$(compose exec -T db psql -U panel -d panel -At -c "SELECT value FROM settings WHERE key = 'app::url'" </dev/null 2>/dev/null | tr -d '\r' || true)
     if [[ -n $url && ${url%/} != "$(panel_url)" ]]; then
-        warn "The backup was made for $url, but this Panel is at $(panel_url); change the URL under Admin > Settings, and any old addresses under Admin > Nodes"
+        warn "The backup was made for $url, but this Panel is at $(panel_url); change the URL under Admin > Settings, and any old addresses under Admin > Nodes and Admin > Database Hosts"
     fi
     run_checks 12 || die "the backup was restored, but some checks failed; see the warnings above"
 }
@@ -4560,6 +5221,11 @@ print_panel_summary() {
     [[ $REQUIRE_2FA != "yes" ]] || notes+=$'\n'"${GREEN}First login:${RESET}  Set up two-factor authentication with an authenticator app"
     [[ $BACKUP_SCHEDULE == @(|off) ]] \
         || notes+=$'\n'"${GREEN}Backups:${RESET}      Panel $(backup_schedule_text "$BACKUP_SCHEDULE"), in ${INSTALL_DIR}/backups; copy them to another place too"
+
+    if [[ -n $TEST_SERVER_ADDRESS ]]; then
+        notes+=$'\n'"${GREEN}Test server:${RESET}  ${SERVER_NAME}, at ${TEST_SERVER_ADDRESS}; open it in the Panel to follow its installation"
+    fi
+    [[ $DATABASE_HOST != "yes" ]] || notes+=$'\n'"${GREEN}Databases:${RESET}    MariaDB, in ${DATABASE_INSTALL_DIR}"
 
     cat <<EOF
 
@@ -4824,6 +5490,7 @@ choose_backup_schedule() {
 # ------------------------------------------------------------------------------
 
 main() {
+    local database_updated=true
     parse_options "$@"
     [[ $EUID -eq 0 ]] || die "run this installer as root (for example: sudo bash install.sh)"
     print_banner
@@ -4887,8 +5554,11 @@ main() {
         if $UPDATE; then
             check_host
             update_installation
+            update_database || database_updated=false
+            update_caddy
             set_up_backup_schedule
             run_checks 12 || die "the update finished, but some checks failed; see the warnings above"
+            $database_updated || die "everything else was updated, but MariaDB was not; see the warning above"
         else
             # Retry in case a container has just restarted.
             run_checks 3 || exit 1
@@ -4975,8 +5645,10 @@ main() {
                 prompt_node_limits
                 prompt_game_ports
                 prompt_backup_storage
+                prompt_database_host
             fi
             prompt_eggs
+            prompt_test_server
             prompt_mail
             prompt_two_factor
             prompt_backup_schedule

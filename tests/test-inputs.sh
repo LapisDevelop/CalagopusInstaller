@@ -503,5 +503,90 @@ option_error 'separated by commas' --eggs ','
 option_error '3-255 characters' --node-name ab
 option_error '3-255 characters' --location ''
 
+# --- Test server and database host ---
+for value in 2 2G 2g '2 GB' 2GiB ' "2" ' 2048M '2048 MiB' 2.0; do becomes normalize_server_size "$value" 2048; done
+becomes normalize_server_size 1.5 1536
+becomes normalize_server_size 1536m 1536
+becomes normalize_server_size 08 8192
+becomes normalize_server_size '' ''
+becomes normalize_server_size 2T 2t
+becomes normalize_server_size -2 -2
+accepts valid_server_size 256 2048 16777216
+rejects valid_server_size '' 0 255 16777217 99999999 2t -2 1.5 'a[$(id)]'
+accepts valid_test_server none Paper 'Forge Minecraft'
+rejects valid_test_server '' all Paper,Velocity $'a\nb'
+becomes size_text 2048 '2 GiB'
+becomes size_text 1536 '1536 MiB'
+for value in '860 860' '3432 3432' '4096 4096' '99999 4096'; do
+    actual=$(default_server_size "${value% *}" 4096)
+    ok=false; [[ $actual == "${value#* }" ]] && ok=true
+    report $ok "default_server_size ${value% *} gave $actual, expected ${value#* }"
+done
+option_sets DATABASE_HOST yes --database-host
+option_sets DATABASE_ACCESS public --database-host
+option_sets DATABASE_HOST yes --private-database
+option_sets DATABASE_ACCESS local --private-database
+option_sets DATABASE_ACCESS local --database-host --private-database
+option_sets DATABASE_ACCESS local --private-database --database-host
+GAME_PORTS=3300-3310,25565
+accepts is_game_port 3300 3306 3310 25565
+rejects is_game_port 3299 3311 25564
+GAME_PORTS=none
+rejects is_game_port 3306
+GAME_PORTS=""
+rejects is_game_port 3306
+accepts valid_backup_paths databases.sql.gz database.sql.gz
+rejects valid_backup_paths databasesql.gz x/databases.sql.gz databases.sql.gz.sh
+option_sets TEST_SERVER Paper --test-server ' "Paper" '
+option_sets SERVER_NAME 'My server' --server-name 'My server'
+option_sets SERVER_CPU 150 --server-cpu ' 150% '
+option_sets SERVER_CPU 0 --server-cpu 0
+option_error 'whole number in %' --server-cpu 1.5
+option_error 'whole number in %' --server-cpu -1
+accepts valid_server_cpu 0 1 100 6400
+rejects valid_server_cpu '' 007 -1 1.5 1000000 'a[\$(id)]'
+becomes cpu_text 0 'no CPU limit'
+becomes cpu_text 150 '150% CPU'
+option_sets SERVER_MEMORY 1536 --server-memory 1.5G
+option_sets SERVER_DISK 10240 --server-disk 10
+option_error 'name of one egg' --test-server all
+option_error 'name of one egg' --test-server 'Paper, Velocity'
+option_error '3-255 characters' --server-name ab
+option_error 'from 256M to 16384G' --server-memory 100M
+option_error 'from 256M to 16384G' --server-disk lots
+for option in --test-server --server-name --server-cpu --server-memory --server-disk; do option_error 'requires' "$option"; done
+
+# test_server_check EXPECTED_TEXT SETTINGS...: an empty text means that the options are accepted.
+test_server_check() {
+    local expected=$1 output ok=false
+    shift
+    output=$(
+        node_memory_mib() { printf 4000; }
+        node_disk_mib() { printf 20000; }
+        nproc() { printf 4; }
+        DEPLOYMENT_MODE=aio GAME_PORTS=25565 EGGS=Paper,Velocity TEST_SERVER=Paper
+        for setting in "$@"; do printf -v "${setting%%=*}" '%s' "${setting#*=}"; done
+        check_test_server_options 2>&1
+    )
+    if [[ -z $expected ]]; then [[ -z $output ]] && ok=true; else [[ $output == *"$expected"* ]] && ok=true; fi
+    report $ok "test server with $* gave \"$output\", expected \"$expected\""
+}
+test_server_check ''
+test_server_check '' TEST_SERVER=velocity
+test_server_check '' EGGS=all TEST_SERVER=Terraria
+test_server_check '' TEST_SERVER=
+test_server_check 'only to All-in-One' DEPLOYMENT_MODE=panel
+test_server_check 'only to All-in-One' DEPLOYMENT_MODE=wings
+test_server_check 'needs --game-ports' GAME_PORTS=
+test_server_check 'needs --game-ports' GAME_PORTS=none
+test_server_check 'one of the --eggs' TEST_SERVER=Forge
+test_server_check 'one of the --eggs' EGGS=none
+test_server_check 'also need --test-server' TEST_SERVER= SERVER_NAME=Test
+test_server_check '' SERVER_CPU=400
+test_server_check 'more than the 400%' SERVER_CPU=401
+test_server_check 'also need --test-server' TEST_SERVER= SERVER_CPU=0
+test_server_check 'more than the 4000' SERVER_MEMORY=4001
+test_server_check 'more than the 20000' SERVER_DISK=20001
+
 printf '%s passed, %s failed\n' "$passed" "$failed"
 ((failed == 0))
